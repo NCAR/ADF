@@ -19,7 +19,7 @@ warnings.formatwarning = utils.my_formatwarning
 P0 = 1.0e5              # reference pressure, Pa
 KAPPA = 287.0 / 1004.0  # R_dry / cp_dry
 
-#TEM variables to plot. TZM is derived here from THZM (and PMID):
+#TEM variables to plot. TZM is derived here from THZM (and PZM):
 TEM_PLOT_VARS = ["UZM","THZM","TZM","EPFY","EPFZ","VTEM","WTEM","PSITEM","DELF"]
 
 def tem(adf):
@@ -35,8 +35,9 @@ def tem(adf):
     Notes:
      - If any of the TEM files are missing, the ADF skips this plotting script and moves on.
      - THZM is plotted as potential temperature; TZM is derived from it using
-       each case's own zonal mean PMID, which create_TEM_files copies into the
-       TEM file. Without PMID the hybrid 'lev' coordinate is used instead.
+       each case's own zonal mean model pressure, which create_TEM_files
+       stores in the TEM file as 'PZM'. Without it the hybrid vertical
+       coordinate is used instead.
      - When the test case and baseline/obs are on different vertical (or
        latitude) grids, the test case is interpolated onto the baseline grid
        (linearly in log-pressure) for the difference panel, over the range
@@ -116,7 +117,8 @@ def tem(adf):
             print("\t 'cam_tem_loc' not found for baseline in config file, so no TEM plots will be generated.")
             return
         #End if
-        base_file = Path(tem_base_loc) / f'{base_name}.TEMdiag_{syear_baseline}-{eyear_baseline}.nc'
+        base_file = Path(tem_base_loc) / adf.data.tem_file_name(base_name, syear_baseline,
+                                                                 eyear_baseline)
     #End if
 
     #Check to see if baseline/obs TEM file exists
@@ -131,7 +133,7 @@ def tem(adf):
     case_datasets = []
     for idx, case_name in enumerate(case_names):
         tem_case = Path(tem_case_locs[idx]) / \
-                   f'{case_name}.TEMdiag_{syear_cases[idx]}-{eyear_cases[idx]}.nc'
+                   adf.data.tem_file_name(case_name, syear_cases[idx], eyear_cases[idx])
         if not tem_case.is_file():
             print(f"\t'{tem_case}' does not exist. TEM plots will be skipped.")
             return
@@ -400,15 +402,19 @@ def _mesh(da):
 def _to_temperature(ds, theta, season, label):
     """
     Convert the seasonal mean potential temperature `theta` to temperature,
-    using the seasonal mean zonal mean PMID from the TEM dataset `ds`.
+    using the seasonal mean zonal mean model pressure from the TEM dataset `ds`.
 
-    Falls back to the hybrid vertical coordinate (with a warning) when PMID is
-    not available, since that coordinate is only approximately pressure.
+    create_TEM_files stores that pressure as 'PZM' (PMID or PINT, to match the
+    TEM grid). TEM files written by an older version of this branch carry
+    'PMID' instead, which is used on the 'lev' grid. Falls back to the hybrid
+    vertical coordinate (with a warning) when neither is available, since that
+    coordinate is only approximately pressure.
     """
     lev_name = utils.vertical_dim(theta)
     pres = None
-    if "PMID" in ds and lev_name == "lev":
-        pmid = ds["PMID"].squeeze()
+    pvar = "PZM" if "PZM" in ds else "PMID" if lev_name == "lev" else None
+    if pvar is not None and pvar in ds:
+        pmid = ds[pvar].squeeze()
         #CAM writes PMID in Pa:
         if str(pmid.attrs.get("units", "Pa")).lower() in ("hpa", "mb", "millibars"):
             pmid = pmid * 100.0
@@ -422,8 +428,12 @@ def _to_temperature(ds, theta, season, label):
     #End if
     if pres is None:
         if season == "ANN":
-            warnings.warn(f"\t    WARNING: no usable PMID found for {label}, converting "
-                          f"THZM with the hybrid '{lev_name}' coordinate instead.")
+            field = utils.pressure_field_name(lev_name)
+            warnings.warn(f"\t    WARNING: no usable model pressure (PZM) in the TEM "
+                          f"file for {label}, converting THZM with the hybrid "
+                          f"'{lev_name}' coordinate instead. For the exact conversion, "
+                          f"have {field} in the time series or main history files and "
+                          "remake the TEM files ('overwrite_tem: true').")
         #End if
         pres = theta[lev_name] * 100.0
     #End if

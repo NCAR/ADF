@@ -8,14 +8,12 @@ from scipy import integrate
 from numpy import ma
 from datetime import date
 from pathlib import Path
-from glob import glob
-from itertools import chain
 
 import adf_utils as utils
 
 
 #TEM variables written to (and plotted from) the TEM files.
-#NOTE: TZM is not calculated here; tem.py derives it from THZM and PMID.
+#NOTE: TZM is not calculated here; tem.py derives it from THZM and PZM.
 TEM_VAR_LIST = ["UZM","THZM","EPFY","EPFZ","VTEM","WTEM","PSITEM","DELF",
                 "UTENDVTEM","UTENDWTEM"]
 
@@ -36,10 +34,14 @@ def create_TEM_files(adf):
 
     Reads the zonal mean fields listed in TEM_INPUT_VARS from the history
     stream named by 'tem_hist_str' (default 'h4a') and writes
-    '<case>.TEMdiag_<start>-<end>.nc' into 'cam_tem_loc'. The zonal mean surface
-    and mid-level pressure (PS, PMID) are also copied in from the case's main
-    history stream, if available, so that tem.py can convert potential
-    temperature to temperature with the model's own pressure.
+    '<case>.TEMdiag_<start>-<end>.nc' into 'cam_tem_loc'. The history files are
+    read through adf.data.
+
+    The file also carries the model's zonal mean pressure, 'PZM', for the same
+    time steps (see tem_pressure), so that tem.py can convert potential
+    temperature to temperature with the model's own pressure. It comes from the
+    PMID (or PINT) time series, or failing that the case's main history stream,
+    since the TEM history stream has no pressure of its own.
 
     A baseline simulation is appended to the list of cases and processed the
     same way. Observations already hold TEM diagnostics, so they are only
@@ -59,8 +61,6 @@ def create_TEM_files(adf):
 
     #Grab history files locations
     cam_hist_locs = adf.get_cam_info("cam_hist_loc", required=True)
-    #Main history stream for each case (where PS and PMID are found):
-    cam_hist_strs = [_first_stream(h, "cam.h0a") for h in adf.hist_string["test_hist_str"]]
 
     #Extract test case years
     start_years   = adf.climo_yrs["syears"]
@@ -93,7 +93,6 @@ def create_TEM_files(adf):
         _write_obs_tem_file(adf, TEM_VAR_LIST, res, tem_locs[0])
     elif tem_base_loc:
         cam_hist_locs.append(adf.get_baseline_info("cam_hist_loc", required=True))
-        cam_hist_strs.append(_first_stream(adf.hist_string["base_hist_str"], "cam.h0a"))
         case_names.append(base_name)
         start_years.append(adf.climo_yrs["syear_baseline"])
         end_years.append(adf.climo_yrs["eyear_baseline"])
@@ -104,9 +103,10 @@ def create_TEM_files(adf):
         print("\t 'cam_tem_loc' not found in 'diag_cam_baseline_climo', so no baseline files/diagnostics will be generated.")
     #End if (check for obs)
 
-    #Loop over cases:
+    #Loop over cases (a baseline simulation, if appended above, comes last):
     skipped = []
     for case_idx, case_name in enumerate(case_names):
+        is_baseline = case_idx >= ncases
 
         print(f"\t Processing TEM for case '{case_name}' :")
 
@@ -134,14 +134,11 @@ def create_TEM_files(adf):
             continue
         #End if
 
-        #Main history stream, for PS and PMID:
-        hist0_str = cam_hist_strs[case_idx]
-
         #Get full path and file for file name
         output_loc_idx = tem_locs[case_idx]
 
         #Set case file name
-        tem_fil = output_loc_idx / f'{case_name}.TEMdiag_{start_year}-{end_year}.nc'
+        tem_fil = output_loc_idx / adf.data.tem_file_name(case_name, start_year, end_year)
 
         #Get current case tem over-write boolean
         overwrite_tem = overwrite_tem_cases[case_idx]
@@ -155,11 +152,18 @@ def create_TEM_files(adf):
             print("\t    INFO: Found TEM file but clobber is True, so over-writing file.")
         #End if
 
-        #Glob each set of years (leading zeros on the year just in case)
-        hist_files = _glob_years(starting_location, hist_str, start_year, end_year)
-        hist0_files = _glob_years(starting_location, hist0_str, start_year, end_year)
-
-        ds = xr.open_mfdataset(hist_files, decode_times=True, combine='by_coords')
+        #The TEM stream's history files for the climatology years:
+        if is_baseline:
+            ds = adf.data.load_reference_history_dataset(hist_str, start_year, end_year)
+        else:
+            ds = adf.data.load_history_dataset(case_name, hist_str, start_year, end_year)
+        #End if
+        if ds is None:
+            print(f"\t    WARNING: no CAM history {hist_str} files for years "
+                  f"{start_year}-{end_year}, skipping TEM for '{case_name}'.")
+            skipped.append(case_name)
+            continue
+        #End if
 
         #Newer CESM versions call the zonal mean latitude 'zmlat' rather than
         #'zalat'; settle on 'zalat' so the rest of the ADF only sees one name:
@@ -202,17 +206,12 @@ def create_TEM_files(adf):
             #End if
         #End for
 
-        #Add zonal mean PS and PMID, used by tem.py to derive TZM:
-        if lev_name == 'lev':
-            pres = _zonal_mean_pressure(hist0_files, dstem0)
-            for pvar, pdata in pres.items():
-                dstem0[pvar] = pdata
-            #End for
-            if 'PMID' not in pres:
-                print(f"\t    WARNING: no PMID found in the {hist0_str} files for "
-                      f"'{case_name}', so TZM will be derived with the hybrid "
-                      "'lev' coordinate instead.")
-            #End if
+        #The model's own pressure, used by tem.py to derive TZM, carried in the
+        #TEM file so it covers the same time steps:
+        pzm = tem_pressure(adf, None if is_baseline else case_name, dstem0, lev_name,
+                           start_year, end_year)
+        if pzm is not None:
+            dstem0['PZM'] = pzm
         #End if
 
         # write output to a netcdf file
@@ -269,17 +268,6 @@ def _ensure_dir(path):
 
 #########
 
-def _glob_years(location, hist_str, start_year, end_year):
-    """
-    Return the sorted history files for stream `hist_str` covering the years
-    `start_year` through `end_year`.
-    """
-    return sorted(chain.from_iterable(
-        glob(f"{location}/*{hist_str}.{yr:04d}*.nc")
-        for yr in range(int(start_year), int(end_year) + 1)))
-
-#########
-
 def _normalize_zonal_lat(ds):
     """
     Rename the zonal mean latitude 'zmlat' to 'zalat', if needed.
@@ -297,47 +285,124 @@ def _normalize_zonal_lat(ds):
 
 #########
 
-def _zonal_mean_pressure(hist0_files, dstem):
+def tem_pressure(adf, case_name, dstem, lev_name, start_year=None, end_year=None):
     """
-    Return the zonal mean PS and PMID, interpolated onto the TEM latitudes.
+    Zonal mean model pressure on the TEM grid, one field per TEM time step.
 
     Parameters
     ----------
-    hist0_files : list
-        History files from the case's main stream.
+    adf : AdfDiag
+        The diagnostics object, whose data layer reads the pressure.
+    case_name : str or None
+        A test case name, or None for the baseline.
     dstem : xarray.Dataset
-        TEM dataset, used for its 'zalat' coordinate and time stamps.
+        The TEM diagnostics just calculated, with their 'time_bnds'.
+    lev_name : str
+        Vertical dimension of `dstem`: 'lev' (PMID is used) or 'ilev' (PINT).
+    start_year, end_year : int, optional
+        Years of the TEM file, for reading the main history stream. Default to
+        the case's climatology years.
 
     Returns
     -------
-    dict
-        {name: DataArray} for whichever of PS and PMID could be found.
+    xarray.DataArray or None
+        'PZM', in Pa, on the (time, lev_name, zalat) grid of `dstem`; None, with
+        a message, when no usable pressure is found, which leaves tem.py to fall
+        back on the hybrid coordinate.
+
+    Notes
+    -----
+    The TEM history stream carries no pressure of its own, so the model's PMID
+    or PINT is used: the pressure the model actually used, which for the
+    dry-mass vertical coordinate in recent CAM/WACCM the hybrid coefficients do
+    not give. It is read from the time series if there is one, otherwise from
+    the case's main history stream. Each TEM time step takes the monthly mean
+    pressure of the month it falls in, so a monthly stream matches exactly and
+    a daily one gets its month's mean; a month the pressure does not cover is
+    left missing. Stored here rather than read when plotting, so that the
+    pressure covers the same years as the TEM fields it goes with.
     """
-    if not hist0_files:
-        return {}
+    field = utils.pressure_field_name(lev_name)
+    if case_name is None:
+        ds_pres = adf.data.load_reference_timeseries_dataset(field)
+    else:
+        ds_pres = adf.data.load_timeseries_dataset(case_name, field)
+    #End if
+    source = f"{field} time series"
+    if ds_pres is None or field not in ds_pres:
+        #No time series, so try the main history stream, with time moved to the
+        #middle of each averaging interval so steps fall in the right month:
+        if case_name is None:
+            ds_pres = adf.data.load_reference_history_dataset(
+                None, start_year, end_year, use_time_bounds=True)
+        else:
+            ds_pres = adf.data.load_history_dataset(
+                case_name, None, start_year, end_year, use_time_bounds=True)
+        #End if
+        source = f"{field} from the main history stream"
+    #End if
+    if ds_pres is None or field not in ds_pres:
+        print(f"\t    INFO: no {field} time series or history field, so the TEM "
+              "file will not carry the model pressure (PZM).")
+        return None
+    #End if
+    pres = ds_pres[field]
+    if "lat" not in pres.dims:
+        print(f"\t    INFO: {source} is not on a lat/lon grid, so the "
+              "TEM file will not carry the model pressure (PZM).")
+        return None
     #End if
 
-    ds_h0 = xr.open_mfdataset(hist0_files, decode_times=True, combine='by_coords')
-    ds_h0 = utils.use_time_bounds_midpoint(ds_h0)
+    #The month each TEM step falls in, from the middle of its interval:
+    tem_time = utils.use_time_bounds_midpoint(dstem).time
+    tem_month = (tem_time.dt.year * 100 + tem_time.dt.month).values
 
-    target_lat = xr.DataArray(dstem['zalat'].values, dims="zalat",
-                              coords={"zalat": dstem['zalat'].values})
-    out = {}
-    for pvar in ("PS", "PMID"):
-        if pvar not in ds_h0:
-            continue
-        #End if
-        #Take the zonal mean first, then interpolate onto the TEM latitudes
-        #(interpolating onto a target named 'zalat' renames the dimension):
-        pdata = ds_h0[pvar].mean(dim="lon")
-        pdata = pdata.interp(lat=target_lat, method="linear",
-                             kwargs={"fill_value": "extrapolate"})
-        #Match the TEM time stamps (both are interval midpoints):
-        pdata = pdata.assign_coords(time=dstem['time'].values) \
-                if pdata.sizes['time'] == dstem.sizes['time'] else pdata
-        out[pvar] = pdata.compute()
-    #End for
-    return out
+    #Monthly zonal means of the pressure for just those months:
+    pres_month = (pres.time.dt.year * 100 + pres.time.dt.month).values
+    wanted = np.isin(pres_month, tem_month)
+    pres = pres.isel(time=wanted)
+    if pres.sizes["time"] == 0:
+        print(f"\t    INFO: {source} does not cover the TEM years, so "
+              "the TEM file will not carry the model pressure (PZM).")
+        return None
+    #End if
+    if "lon" in pres.dims:
+        pres = pres.mean(dim="lon")
+    #End if
+    pres = pres.assign_coords(month=("time", pres_month[wanted]))
+    pres = pres.groupby("month").mean("time")
+
+    #CAM writes these in Pa; convert before the arithmetic below drops attrs.
+    if str(ds_pres[field].attrs.get("units", "Pa")).lower() in ("hpa", "mb", "millibars"):
+        pres = pres * 100.0
+    #End if
+
+    #One field per TEM step, on the TEM latitudes:
+    pres = pres.reindex(month=tem_month).rename(month="time")
+    pres = pres.assign_coords(time=dstem.time.values)
+    target_lat = xr.DataArray(dstem["zalat"].values, dims="zalat",
+                              coords={"zalat": dstem["zalat"].values})
+    pres = pres.interp(lat=target_lat, method="linear",
+                       kwargs={"fill_value": "extrapolate"}).drop_vars("lat", errors="ignore")
+
+    #And on the TEM levels, unless they are already the same. Matching sizes
+    #are not enough: the two grids can have the same number of levels at
+    #different pressures, and xarray would then align them to an empty
+    #intersection instead of raising.
+    pres_lev = utils.vertical_dim(pres)
+    if pres_lev is not None and not np.array_equal(pres[pres_lev].values,
+                                                   dstem[lev_name].values):
+        target_lev = xr.DataArray(dstem[lev_name].values, dims=lev_name,
+                                  coords={lev_name: dstem[lev_name].values})
+        pres = pres.interp({pres_lev: target_lev}, method="linear",
+                           kwargs={"fill_value": "extrapolate"})
+    #End if
+
+    pres = pres.transpose("time", lev_name, "zalat").astype("float32").compute()
+    pres.attrs = {"units": "Pa",
+                  "long_name": f"zonal mean {field} on the TEM grid",
+                  "source": f"{source}, monthly means"}
+    return pres
 
 #########
 
