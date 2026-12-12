@@ -7,9 +7,8 @@ differences.  It has to work for fields written with no units (e.g. AODVISdn),
 and has to leave the percent difference missing where it cannot be computed,
 so masked points plot as blank rather than as 0%.
 
-NOTE: these tests import adf_utils, which imports xarray, so they are skipped
-in CI, which installs only PyYAML and pytest.  They run in a full ADF
-environment.
+NOTE: these tests import adf_utils, which imports xarray, so they need the
+full ADF environment, which CI runs them in (see ADF_unit_tests.yaml).
 """
 
 import os
