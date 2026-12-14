@@ -438,14 +438,23 @@ def statistics_table(adf):
     #----------------------------
     #Check if observations are being compared to, if so skip table comparison...
     if not adf.get_basic_info("compare_obs"):
-        #Check if all tables were created to compare against, if not, skip table comparison...
-        if len(csv_list) != len(case_names):
-            print("\tNot enough cases to compare, skipping comparison table...")
+        #The baseline was appended last, and its table went to its own output location:
+        base_csv = Path(output_locs[len(case_names) - 1]) / f"{table_prefix}_{case_names[-1]}.csv"
+        if base_csv not in csv_list:
+            print("\tNo baseline table to compare against, skipping comparison tables...")
         else:
-            #Create comparison table for both cases
-            print("\n  Making comparison table...")
-            _df_comp_table(adf, output_location, case_names, table_prefix)
-            print("  ... Comparison table has been generated successfully")
+            #One comparison table per test case, in that case's output location:
+            for case_idx, case_name in enumerate(case_names[:-1]):
+                case_loc = Path(output_locs[case_idx])
+                case_csv = case_loc / f"{table_prefix}_{case_name}.csv"
+                if case_csv not in csv_list:
+                    print(f"\tNo table for '{case_name}', skipping its comparison table...")
+                    continue
+                #End if
+                print(f"\n  Making comparison table for '{case_name}'...")
+                _df_comp_table(adf, case_loc, case_csv, base_csv, case_name, table_prefix)
+                print("  ... Comparison table has been generated successfully")
+            #End for
         #End if
     else:
         print(" No comparison table will be generated due to running against obs.")
@@ -491,16 +500,27 @@ def _get_row_vals(data):
 
 #####
 
-def _df_comp_table(adf, output_location, case_names, table_prefix="amwg_table"):
+def _df_comp_table(adf, output_location, case, baseline, case_name, table_prefix="amwg_table"):
+    """Write and post the table comparing one test case with the baseline.
+
+    Parameters
+    ----------
+    adf : AdfDiag
+        The diagnostics object.
+    output_location : pathlib.Path
+        Directory the comparison table is written to (the test case's).
+    case : pathlib.Path
+        The test case's table (CSV).
+    baseline : pathlib.Path
+        The baseline's table (CSV).
+    case_name : str
+        Name of the test case, which the website files the table under.
+    table_prefix : str, optional
+        Prefix of the table file names.
+    """
     import pandas as pd
 
     output_csv_file_comp = output_location / f"{table_prefix}_comp.csv"
-
-    # * * * * * * * * * * * * * * * * * * * * * * * * * * * *
-    #This will be for single-case for now (case_names[0]),
-    #will need to change to loop as multi-case is introduced
-    case = output_location/f"{table_prefix}_{case_names[0]}.csv"
-    baseline = output_location/f"{table_prefix}_{case_names[-1]}.csv"
 
     #Read in test case and baseline dataframes:
     df_case = pd.read_csv(case)
@@ -523,7 +543,7 @@ def _df_comp_table(adf, output_location, case_names, table_prefix="amwg_table"):
     df_comp.to_csv(output_csv_file_comp, header=cols_comp, index=False)
 
     #Add comparison table dataframe to website (if enabled):
-    adf.add_website_data(df_comp, "Case Comparison", case_names[0], plot_type="Tables")
+    adf.add_website_data(df_comp, "Case Comparison", case_name, plot_type="Tables")
 
 ##############
 #END OF SCRIPT

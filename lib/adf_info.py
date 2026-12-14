@@ -870,6 +870,9 @@ class AdfInfo(AdfConfig):
         climo_eyears_fixed = []
         unstructs = []
         case_comps = []
+        # The baseline's tables go with the first case.  Set before the loop,
+        # so later cases in a multi-case run do not clear it:
+        first_case_dir = ""
         for case_idx, case_name in enumerate(case_names):
             # Whether the case is on a native grid is read from its data
             # below: a history file, or else a pre-made time series file.
@@ -1026,7 +1029,6 @@ class AdfInfo(AdfConfig):
             self.__plot_location.append(plot_loc)
 
             # If first iteration, then save directory name for use by baseline:
-            first_case_dir = ""
             if case_idx == 0:
                 first_case_dir = direc_name
             # End if
