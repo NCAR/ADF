@@ -27,7 +27,9 @@ def global_mean_timeseries(adfobj):
     Make a combined plot, save it, add it to website.
     Include the CESM2 LENS2 range and mean when the variable defaults name a
     'lens2_file' for the variable (a path, or a file name in the config's
-    'lens2_data_loc') and it can be read.
+    'lens2_data_loc') and it can be read, cut to the model years plus
+    LENS2_PAD_YEARS on each side (and left off if none of its years are
+    within that span).
 
     Land (CLM) cases, where ``adfobj.model_component`` is "lnd", are averaged
     the same way except that:
@@ -406,6 +408,42 @@ class Lens2Data:
 ######
 
 
+LENS2_PAD_YEARS = 5
+"""Years of LENS2 kept on either side of the model years."""
+
+
+def lens2_in_model_years(lens_da, model_years, pad=LENS2_PAD_YEARS):
+    """The LENS2 years within ``pad`` years of the model years.
+
+    LENS2 runs 1850-2100, so without this a run numbered from year 1 (or any
+    short run) is squeezed against one edge of a 250-year axis.
+
+    Parameters
+    ----------
+    lens_da : xarray.DataArray
+        LENS2 annual means, with a 'year' coordinate.
+    model_years : list
+        The 'year' values of each series on the plot.
+    pad : int, optional
+        Years kept before the first and after the last model year.
+
+    Returns
+    -------
+    xarray.DataArray or None
+        The LENS2 years from the first model year minus ``pad`` to the last
+        plus ``pad``, or None when there are none (or no model years).
+    """
+    years = [np.asarray(yrs) for yrs in model_years if np.size(yrs)]
+    if not years:
+        return None
+    first = min(yrs.min() for yrs in years) - pad
+    last = max(yrs.max() for yrs in years) + pad
+    in_years = lens_da.where((lens_da.year >= first) & (lens_da.year <= last), drop=True)
+    if in_years.sizes.get("year", 0) == 0:
+        return None
+    return in_years
+
+
 def make_plot(case_ts, lens2, label=None, ref_ts_da=None):
     """plot yearly values of ref_ts_da"""
     fig, ax = plt.subplots()
@@ -418,13 +456,24 @@ def make_plot(case_ts, lens2, label=None, ref_ts_da=None):
         ax.plot(cdata.year, cdata, label=c)
 
     field = lens2.field  # this will be defined even if no LENS2 data
+    lens_da = None
     if lens2.has_lens:
-        lensmin = lens2.lens2[field].min("M")  # note: "M" is the member dimension
-        lensmax = lens2.lens2[field].max("M")
+        model_years = [cdata.year for cdata in case_ts.values()]
+        if ref_ts_da is not None:
+            model_years.append(ref_ts_da.year)
+        lens_da = lens2_in_model_years(lens2.lens2[field], model_years)
+        if lens_da is None:
+            print(
+                f"\t    INFO: The LENS2 years for {field} are not within {LENS2_PAD_YEARS}"
+                " years of the model years, so LENS2 is left off the plot."
+            )
+    if lens_da is not None:
+        lensmin = lens_da.min("M")  # note: "M" is the member dimension
+        lensmax = lens_da.max("M")
         ax.fill_between(lensmin.year, lensmin, lensmax, color="lightgray", alpha=0.5)
         ax.plot(
-            lens2.lens2[field].year,
-            lens2.lens2[field].mean("M"),
+            lens_da.year,
+            lens_da.mean("M"),
             color="darkgray",
             linewidth=2,
             label="LENS2",
