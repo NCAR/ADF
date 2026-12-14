@@ -27,16 +27,16 @@ def _pf():
 
 @pytest.mark.parametrize("setting", [None, False, "absent"])
 def test_off_by_default(pf, setting):
-    """Unset or false: left out, with the "off" note."""
+    """Unset or false: left out."""
     kwargs = {} if setting == "absent" else {"pct_diff_panel": setting}
-    assert pf._pct_panel_note(kwargs) == pf.PCT_OFF_MESSAGE
+    assert pf._show_pct_panel(kwargs) is False
 
 
 def test_true_draws_quietly(pf):
     """true: drawn, with no warning."""
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert pf._pct_panel_note({"pct_diff_panel": True}) is None
+        assert pf._show_pct_panel({"pct_diff_panel": True}) is True
 
 
 def test_plot_section_wins(pf):
@@ -46,26 +46,26 @@ def test_plot_section_wins(pf):
         "plot_type": "zonal_mean",
         "zonal_mean": {"pct_diff_panel": False},
     }
-    assert pf._pct_panel_note(kwargs) == pf.PCT_OFF_MESSAGE
+    assert pf._show_pct_panel(kwargs) is False
     # another plot type takes the top-level setting:
     kwargs["plot_type"] = "polar_map"
-    assert pf._pct_panel_note(kwargs) is None
+    assert pf._show_pct_panel(kwargs) is True
 
 
 def test_section_can_turn_it_on(pf):
     """A section can turn the panel on for one plot type only."""
     kwargs = {"plot_type": "polar_map", "polar_map": {"pct_diff_panel": True}}
-    assert pf._pct_panel_note(kwargs) is None
+    assert pf._show_pct_panel(kwargs) is True
     kwargs["plot_type"] = "zonal_mean"
-    assert pf._pct_panel_note(kwargs) == pf.PCT_OFF_MESSAGE
+    assert pf._show_pct_panel(kwargs) is False
 
 
 @pytest.mark.parametrize("setting", ["auto", "always", "check", "yes", 1.5])
 def test_unknown_setting_warns_and_leaves_it_out(pf, setting):
     """A value other than true or false warns and leaves the panel out."""
     with pytest.warns(UserWarning, match="pct_diff_panel"):
-        note = pf._pct_panel_note({"pct_diff_panel": setting})
-    assert note == pf.PCT_OFF_MESSAGE
+        show = pf._show_pct_panel({"pct_diff_panel": setting})
+    assert show is False
 
 
 @pytest.mark.parametrize(

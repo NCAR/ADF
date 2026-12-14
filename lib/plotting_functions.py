@@ -77,11 +77,6 @@ import matplotlib.pyplot as plt  # pylint: disable=wrong-import-order,ungrouped-
 
 EMPTY_MESSAGE = "No Valid\nData Points"
 props = {"boxstyle": "round", "facecolor": "wheat", "alpha": 0.9}
-# What _pct_panel_note returns for a percent panel that is off (the default):
-PCT_OFF_MESSAGE = (
-    "Test % Diff Baseline not shown:\n"
-    "off for this variable (pct_diff_panel in the variable defaults)"
-)
 
 
 # Set seasonal ranges:
@@ -212,8 +207,8 @@ def _raster_colors(cmap, norm, contour_levs, extend="neither"):
     return mpl.colors.from_levels_and_colors(levels, colors, extend=extend)
 
 
-def _pct_panel_note(kwargs):
-    """Return the note to leave in place of a percent panel, or None to draw it.
+def _show_pct_panel(kwargs):
+    """Return whether to draw the percent-difference panel.
 
     Parameters
     ----------
@@ -223,10 +218,9 @@ def _pct_panel_note(kwargs):
 
     Returns
     -------
-    str or None
-        ``None`` (draw the panel) for ``pct_diff_panel: true``;
-        :data:`PCT_OFF_MESSAGE` otherwise, including when ``pct_diff_panel``
-        is not set.
+    bool
+        ``True`` for ``pct_diff_panel: true``; ``False`` otherwise, including
+        when ``pct_diff_panel`` is not set.
 
     Warns
     -----
@@ -250,13 +244,13 @@ def _pct_panel_note(kwargs):
     else:
         setting = kwargs.get("pct_diff_panel", False)
     if setting is True:
-        return None
+        return True
     if setting not in (None, False):
         warnings.warn(
             f"\tWARNING: pct_diff_panel must be true or false, not {setting!r};"
             " leaving the percent difference panel out."
         )
-    return PCT_OFF_MESSAGE
+    return False
 
 
 def polar_domain(hemisphere, domain=None):
@@ -496,10 +490,8 @@ def make_polar_plot(
     fig = plt.figure(figsize=(10, 10), dpi=300)
     gs = mpl.gridspec.GridSpec(2, 4, wspace=0.9)
 
-    # Whether the percent panel is drawn: only if pct_diff_panel turns it on
-    # (a warning if it blows up is judged over the plotted region):
-    pct_note = _pct_panel_note(kwargs)
-    show_pct = pct_note is None
+    # Whether the percent panel is drawn: only if pct_diff_panel turns it on:
+    show_pct = _show_pct_panel(kwargs)
 
     # Test and baseline on the top row; below them the percent and difference
     # panels side by side, or the difference panel alone, centred:
@@ -945,8 +937,7 @@ def plot_map_and_save(
 
     # Whether the percent panel is drawn: only if pct_diff_panel turns it on.
     # Never for vectors.
-    pct_note = None if vector else _pct_panel_note(kwargs)
-    show_pct = not vector and pct_note is None
+    show_pct = not vector and _show_pct_panel(kwargs)
 
     # LAYOUT WITH GRIDSPEC
     # Test and baseline on the top row; below them the percent and difference
@@ -1662,8 +1653,7 @@ def plot_zonal_mean_and_save(
     if has_lev:
         # Generate zonal plot:
         # Whether the percent panel is drawn: only if pct_diff_panel turns it on:
-        pct_note = _pct_panel_note(kwargs)
-        show_pct = pct_note is None
+        show_pct = _show_pct_panel(kwargs)
         fig, ax = plt.subplots(
             figsize=(8, 10 if show_pct else 7.5),
             nrows=4 if show_pct else 3,
@@ -1859,8 +1849,7 @@ def plot_zonal_mean_and_save(
         tyears = f"years: {case_climo_yrs[0]}-{case_climo_yrs[-1]}"
 
         # Whether the percent panel is drawn: only if pct_diff_panel turns it on:
-        pct_note = _pct_panel_note(kwargs)
-        show_pct = pct_note is None
+        show_pct = _show_pct_panel(kwargs)
         fig, ax = plt.subplots(nrows=3 if show_pct else 2)
         ax[0].set_title(f"{tyears}\n{byears}", loc="right", fontsize=6)
 
@@ -2327,8 +2316,7 @@ def plot_meridional_mean_and_save(
 
         # Generate meridional plot:
         # Whether the percent panel is drawn: only if pct_diff_panel turns it on:
-        pct_note = _pct_panel_note(kwargs)
-        show_pct = pct_note is None
+        show_pct = _show_pct_panel(kwargs)
         fig, ax = plt.subplots(
             figsize=(8, 10 if show_pct else 7.5),
             nrows=4 if show_pct else 3,
@@ -2521,8 +2509,7 @@ def plot_meridional_mean_and_save(
         tyears = f"years: {case_climo_yrs[0]}-{case_climo_yrs[-1]}"
 
         # Whether the percent panel is drawn: only if pct_diff_panel turns it on:
-        pct_note = _pct_panel_note(kwargs)
-        show_pct = pct_note is None
+        show_pct = _show_pct_panel(kwargs)
         fig, ax = plt.subplots(nrows=3 if show_pct else 2)
         ax[0].set_title(f"{tyears}\n{byears}", loc="right", fontsize=6)
 
