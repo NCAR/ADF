@@ -8,6 +8,7 @@ maps, and the zonal and meridional means drop that row.
 """
 
 import sys
+import warnings
 from pathlib import Path
 
 import pytest  # pylint: disable=import-error
@@ -150,29 +151,30 @@ def test_polar_layout(tmp_path, figs, setting):
     _check_maps(figs[-1], show_pct=setting is True)
 
 
-def test_blown_up_panel_gets_a_note(tmp_path, figs):
-    """A percent panel that was turned on but blows up is left out, with a note."""
+def test_zero_crossing_panel_is_drawn(tmp_path, figs):
+    """A percent panel that is on is drawn even where the baseline crosses zero."""
     test, ref = _field(5.0)
     ref = ref - 7.0  # crosses zero
     kwargs = _kwargs(True)
     kwargs["wgt"] = np.cos(np.deg2rad(LAT))
-    pf.plot_map_and_save(
-        _Adf(),
-        tmp_path / "map.png",
-        "test",
-        "base",
-        YRS,
-        YRS,
-        test,
-        ref,
-        test - ref,
-        pf.utils.pct_change(test, ref),
-        **kwargs,
-    )
-    fig = figs[-1]
-    _check_maps(fig, show_pct=False)
-    notes = [t.get_text() for a in fig.axes for t in a.texts]
-    assert pf.PCT_HIDDEN_MESSAGE in notes
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        pf.plot_map_and_save(
+            _Adf(),
+            tmp_path / "map.png",
+            "test",
+            "base",
+            YRS,
+            YRS,
+            test,
+            ref,
+            test - ref,
+            pf.utils.pct_change(test, ref),
+            **kwargs,
+        )
+    # No warning about the percent difference (others, e.g. from libraries, are fine):
+    assert not [w for w in caught if "percent" in str(w.message).lower()]
+    _check_maps(figs[-1], show_pct=True)
 
 
 def test_latlon_vector_layout(tmp_path, figs):
