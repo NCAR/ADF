@@ -54,7 +54,9 @@ def process_seasonal_data(mdata, odata, season, comp="atm"):
     
     # Calculate differences
     dseason = mseason - oseason
-    dseason.attrs['units'] = mseason.attrs['units']
+    # Some CAM fields (e.g. AODVISdn) are written with no units at all:
+    if "units" in mseason.attrs:
+        dseason.attrs["units"] = mseason.attrs["units"]
     
     # Percent change, blank where the baseline is ~zero (see utils.pct_change),
     # for land and atmosphere alike: a blank cell, not 0 ("no change"):
