@@ -86,17 +86,38 @@ def test_plot_leaves_lens2_off_for_year_one_runs(capsys):
     """make_plot draws the cases on their own years, without a LENS2 line."""
     fig, ax = gmt.make_plot({"353": _series(1, 10)}, _Lens2("SWCF", _lens2()))
     labels = [line.get_label() for line in ax.get_lines()]
-    assert "LENS2" not in labels
-    assert ax.get_xlim()[1] < 100
+    assert not any("LENS2" in lab for lab in labels)
+    assert ax.get_xlim() == (1, 10)
     assert "LENS2 is left off" in capsys.readouterr().out
+    # The plot says why there is no LENS2:
+    assert "LENS2 not shown" in ax.get_title(loc="right")
     matplotlib.pyplot.close(fig)
 
 
 def test_plot_draws_lens2_for_a_historical_run():
     """With overlapping years, the LENS2 mean is drawn, cut to the run."""
     fig, ax = gmt.make_plot({"hist": _series(1995, 2004)}, _Lens2("SWCF", _lens2()))
-    lens_line = [line for line in ax.get_lines() if line.get_label() == "LENS2"]
+    lens_line = [
+        line for line in ax.get_lines() if line.get_label() == "CESM2 LENS2 mean"
+    ]
     assert len(lens_line) == 1
     xdata = lens_line[0].get_xdata()
     assert xdata.min() == 1990 and xdata.max() == 2009
+    assert ax.get_xlim() == (1990, 2009)
+    assert ax.get_title(loc="right") == ""
+    matplotlib.pyplot.close(fig)
+
+
+def test_plot_colors_match_the_zonal_plots():
+    """The baseline is orange and the first test case blue, as in the zonal plots."""
+    fig, ax = gmt.make_plot(
+        {"353": _series(1, 10), "351": _series(1, 10)},
+        _Lens2("SWCF", None),
+        label="359",
+        ref_ts_da=_series(1, 10),
+    )
+    colors = {line.get_label(): line.get_color() for line in ax.get_lines()}
+    assert colors[r"$\mathbf{Baseline}:$359"] == gmt.BASELINE_COLOR
+    assert colors[r"$\mathbf{Test}:$353"] == gmt.TEST_COLORS[0]
+    assert colors[r"$\mathbf{Test}:$351"] == gmt.TEST_COLORS[1]
     matplotlib.pyplot.close(fig)

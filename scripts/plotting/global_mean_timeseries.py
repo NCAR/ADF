@@ -7,7 +7,6 @@ file each variable's defaults name ('lens2_file', found in the config's
 """
 
 from pathlib import Path
-from types import NoneType
 
 import xarray as xr
 import numpy as np
@@ -254,7 +253,7 @@ def global_mean_timeseries(adfobj):
         else:
             unit = getattr(ref_ts_da, "unit", vres.get("new_unit", "[-]"))
         # End if
-        ax.set_ylabel(unit) # add units
+        ax.set_ylabel(unit, fontsize=FONT_SIZE)  # add units
 
         conditional_save(adfobj, plot_name, fig)
 
@@ -281,12 +280,12 @@ def conditional_save(adfobj, plot_name, fig, verbose=None):
     if adfobj.get_basic_info("redo_plot") and plot_name.is_file():
         # Case 1: Delete old plot, save new plot
         plot_name.unlink()
-        fig.savefig(plot_name)
+        fig.savefig(plot_name, bbox_inches="tight", dpi=300)
     elif (adfobj.get_basic_info("redo_plot") and not plot_name.is_file()) or (
         not adfobj.get_basic_info("redo_plot") and not plot_name.is_file()
     ):
         # Save new plot
-        fig.savefig(plot_name)
+        fig.savefig(plot_name, bbox_inches="tight", dpi=300)
     elif not adfobj.get_basic_info("redo_plot") and plot_name.is_file():
         # Case 2: Keep old plot, do not save new plot
         if verbose:
@@ -438,64 +437,180 @@ def lens2_in_model_years(lens_da, model_years, pad=LENS2_PAD_YEARS):
         return None
     first = min(yrs.min() for yrs in years) - pad
     last = max(yrs.max() for yrs in years) + pad
-    in_years = lens_da.where((lens_da.year >= first) & (lens_da.year <= last), drop=True)
+    in_years = lens_da.where(
+        (lens_da.year >= first) & (lens_da.year <= last), drop=True
+    )
     if in_years.sizes.get("year", 0) == 0:
         return None
     return in_years
 
 
-def make_plot(case_ts, lens2, label=None, ref_ts_da=None):
-    """plot yearly values of ref_ts_da"""
-    fig, ax = plt.subplots()
+# Colors as in the zonal and meridional line plots: the test case blue, the
+# baseline orange.  More test cases take the rest of matplotlib's default
+# colors, leaving out orange and the gray that LENS2 is drawn in.
+BASELINE_COLOR = "#ff7f0e"
+TEST_COLORS = [
+    "#1f77b4",
+    "#2ca02c",
+    "#d62728",
+    "#9467bd",
+    "#8c564b",
+    "#e377c2",
+    "#bcbd22",
+    "#17becf",
+]
+FONT_SIZE = 6
+"""Font size of the labels, ticks and legend, as in the zonal line plots."""
 
-    # Plot reference/baseline if available (the test cases, or the baseline,
-    # may also be plotted on their own)
-    if type(ref_ts_da) != NoneType:
-        ax.plot(ref_ts_da.year, ref_ts_da, label=label)
-    for c, cdata in case_ts.items():
-        ax.plot(cdata.year, cdata, label=c)
+
+def make_plot(case_ts, lens2, label=None, ref_ts_da=None):
+    """Plot the annual global means of each case, the baseline, and LENS2.
+
+    Styled like the line panels of the zonal and meridional mean plots
+    (:func:`plotting_functions.plot_zonal_mean_and_save`): a "FIELD: ANN"
+    title, a frameless legend of bold "Test:"/"Baseline:" labels above the
+    axes, a grid, and small labels.
+
+    Parameters
+    ----------
+    case_ts : dict
+        The annual global means of the test cases, by label.
+    lens2 : Lens2Data
+        The variable's LENS2 data; drawn, cut to the model years, only when
+        some of its years are within ``LENS2_PAD_YEARS`` of them.
+    label : str, optional
+        The baseline's label.
+    ref_ts_da : xarray.DataArray, optional
+        The annual global means of the baseline.
+
+    Returns
+    -------
+    tuple
+        The figure and its axes.
+    """
+    # constrained_layout keeps the figure title clear of the legend above
+    # the axes:
+    fig, ax = plt.subplots(figsize=(6.4, 3.2), constrained_layout=True)
 
     field = lens2.field  # this will be defined even if no LENS2 data
+    model_years = [cdata.year for cdata in case_ts.values()]
+    if ref_ts_da is not None:
+        model_years.append(ref_ts_da.year)
+    # End if
+
     lens_da = None
+    lens_note = None
     if lens2.has_lens:
-        model_years = [cdata.year for cdata in case_ts.values()]
-        if ref_ts_da is not None:
-            model_years.append(ref_ts_da.year)
         lens_da = lens2_in_model_years(lens2.lens2[field], model_years)
         if lens_da is None:
             print(
-                f"\t    INFO: The LENS2 years for {field} are not within {LENS2_PAD_YEARS}"
-                " years of the model years, so LENS2 is left off the plot."
+                f"\t    INFO: The LENS2 years for {field} are not within"
+                f" {LENS2_PAD_YEARS} years of the model years, so LENS2 is left"
+                " off the plot."
             )
+            lens_note = "LENS2 not shown:\nno years near the model years"
+        # End if
+    # End if
+
+    # LENS2 first, so the model lines are drawn over it:
     if lens_da is not None:
         lensmin = lens_da.min("M")  # note: "M" is the member dimension
         lensmax = lens_da.max("M")
-        ax.fill_between(lensmin.year, lensmin, lensmax, color="lightgray", alpha=0.5)
+        ax.fill_between(
+            lensmin.year,
+            lensmin,
+            lensmax,
+            color="lightgray",
+            alpha=0.5,
+            label="CESM2 LENS2 range",
+        )
         ax.plot(
             lens_da.year,
             lens_da.mean("M"),
             color="darkgray",
             linewidth=2,
-            label="LENS2",
+            label="CESM2 LENS2 mean",
         )
-    # Get the current y-axis limits
+    # End if
+
+    # The test cases, then the baseline over them, as in the zonal plots
+    # (either may also be plotted on its own):
+    for num, (case_label, cdata) in enumerate(case_ts.items()):
+        ax.plot(
+            cdata.year,
+            cdata,
+            color=TEST_COLORS[num % len(TEST_COLORS)],
+            label=r"$\mathbf{Test}:$" + f"{case_label}",
+        )
+    # End for
+    if ref_ts_da is not None:
+        ax.plot(
+            ref_ts_da.year,
+            ref_ts_da,
+            color=BASELINE_COLOR,
+            label=r"$\mathbf{Baseline}:$" + f"{label}",
+        )
+    # End if
+
+    # The x-axis spans the plotted years, with no margin (as the zonal
+    # plots span the latitudes):
+    years = [np.asarray(yrs) for yrs in model_years if np.size(yrs)]
+    if lens_da is not None:
+        years.append(np.asarray(lens_da.year))
+    # End if
+    if years:
+        first = min(yrs.min() for yrs in years)
+        last = max(yrs.max() for yrs in years)
+        if last > first:
+            ax.set_xlim(first, last)
+        # End if
+    # End if
+
+    # Mark zero when the y-axis crosses it:
     ymin, ymax = ax.get_ylim()
-    # Check if the y-axis crosses zero
     if ymin < 0 < ymax:
-        ax.axhline(y=0, color="lightgray", linestyle="-", linewidth=1)
-    ax.set_title(field, loc="left")
+        ax.axhline(y=0, color="dimgray", linestyle="-", linewidth=0.8)
+    # End if
+
+    fig.suptitle(
+        f"{field}: ANN",
+        fontsize=12,
+        fontfamily=["DejaVu Sans", "Liberation Sans", "sans-serif"],
+    )
+    if lens_note:
+        ax.set_title(lens_note, loc="right", fontsize=FONT_SIZE)
+    # End if
 
     # Force x-axis to use only integer labels
     ax.xaxis.set_major_locator(ticker.MaxNLocator(integer=True))
+    ax.yaxis.set_major_locator(ticker.MaxNLocator(nbins=6))
+    ax.tick_params("both", length=3, width=1, which="major")
+    ax.tick_params("both", length=3, width=1, which="minor")
+    ax.tick_params(axis="both", labelsize=FONT_SIZE)
+    ax.grid(True)
+    ax.set_xlabel("YEAR", fontsize=FONT_SIZE)
 
-    ax.set_xlabel("YEAR")
-    # Place the legend
+    # The legend above the axes, on the left, as in the zonal plots, with
+    # the test cases first and LENS2 last (it is drawn first, underneath):
+    handles, labels = ax.get_legend_handles_labels()
+    n_lens = 2 if lens_da is not None else 0
+    handles = handles[n_lens:] + handles[:n_lens]
+    labels = labels[n_lens:] + labels[:n_lens]
     ax.legend(
-        bbox_to_anchor=(0.5, -0.15), loc="upper center", ncol=max(min(len(case_ts), 3), 1)
+        handles,
+        labels,
+        loc="lower left",
+        bbox_to_anchor=(0.0, 1.01),
+        borderaxespad=0.0,
+        fontsize=FONT_SIZE,
+        frameon=False,
+        labelspacing=0.3,
+        ncol=1 if len(labels) <= 4 else 2,
     )
-    plt.tight_layout(pad=2, w_pad=1.0, h_pad=1.0)
 
     return fig, ax
+
+
 ######
 
 
