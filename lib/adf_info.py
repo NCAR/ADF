@@ -487,6 +487,7 @@ class AdfInfo(AdfConfig):
             # Check if any a weights file exists if using native grid, OPTIONAL
             baseline_wgts_file = None  # self.get_baseline_info("weights_file")
             self.__baseline_wgts_file = baseline_wgts_file
+            self.__baseline_cons_wgts_file = None
 
             baseline_regrid_method = None  # self.get_baseline_info("regrid_method")
             if baseline_regrid_method == "conservative":
@@ -558,6 +559,12 @@ class AdfInfo(AdfConfig):
             # Check if any a weights file exists if using native grid, OPTIONAL
             baseline_wgts_file = self.get_baseline_info("weights_file")
             self.__baseline_wgts_file = baseline_wgts_file
+
+            # Conservative weights file for the variables marked
+            # "regrid_conservative" in the variable defaults, OPTIONAL:
+            self.__baseline_cons_wgts_file = self.get_baseline_info(
+                "conservative_weights_file"
+            )
 
             baseline_regrid_method = self.get_baseline_info("regrid_method")
             if baseline_regrid_method == "conservative":
@@ -747,10 +754,6 @@ class AdfInfo(AdfConfig):
             unstructured_plotting = False
         self.__unstructured_plotting = unstructured_plotting
 
-        # Mesh file
-        mesh_file = self.get_basic_info("mesh_file")
-        self.__mesh_file = mesh_file
-
         # Case names:
         case_names = self.get_cam_info("cam_case_name", required=True)
 
@@ -840,6 +843,13 @@ class AdfInfo(AdfConfig):
             cam_wgts_files = [None] * len(case_names)
         self.__cam_wgts_files = cam_wgts_files
 
+        # Conservative weights file for the variables marked
+        # "regrid_conservative" in the variable defaults, OPTIONAL:
+        cam_cons_wgts_files = self.get_cam_info("conservative_weights_file")
+        if cam_cons_wgts_files is None:
+            cam_cons_wgts_files = [None] * len(case_names)
+        self.__cam_cons_wgts_files = cam_cons_wgts_files
+
         # The method is checked (and "conservative" mapped to what xesmf
         # needs) by adf_utils.grid_to_latlon, which also takes None:
         cam_regrid_method = self.get_cam_info("regrid_method")
@@ -860,6 +870,9 @@ class AdfInfo(AdfConfig):
         climo_eyears_fixed = []
         unstructs = []
         case_comps = []
+        # The baseline's tables go with the first case.  Set before the loop,
+        # so later cases in a multi-case run do not clear it:
+        first_case_dir = ""
         for case_idx, case_name in enumerate(case_names):
             # Whether the case is on a native grid is read from its data
             # below: a history file, or else a pre-made time series file.
@@ -1016,7 +1029,6 @@ class AdfInfo(AdfConfig):
             self.__plot_location.append(plot_loc)
 
             # If first iteration, then save directory name for use by baseline:
-            first_case_dir = ""
             if case_idx == 0:
                 first_case_dir = direc_name
             # End if
@@ -1028,7 +1040,8 @@ class AdfInfo(AdfConfig):
                 print(
                     "\tINFO: Directory not found, making new diagnostic plot location"
                 )
-                diag_location.mkdir(parents=True)
+                # exist_ok: another ADF job may make it at the same time
+                diag_location.mkdir(parents=True, exist_ok=True)
         # End for
 
         self.__syears = syears_fixed
@@ -1219,13 +1232,6 @@ class AdfInfo(AdfConfig):
         """Return the "unstructured_plotting" logical to the user if requested."""
         return self.__unstructured_plotting
 
-    # Create property needed to return the "diag_basic_info" "mesh_file" to user
-    # (the diagnostics use each case's own mesh, from "mesh_files", instead):
-    @property
-    def mesh_file(self):
-        """Return the "mesh_file" path from "diag_basic_info" (None if not given)."""
-        return self.__mesh_file
-
     # Create property needed to return the test case and baseline mesh files to user:
     @property
     def mesh_files(self):
@@ -1283,10 +1289,14 @@ class AdfInfo(AdfConfig):
         # modify these variables, as they are mutable and thus passed by reference:
         cam_wgts_files = copy.copy(self.__cam_wgts_files)
         baseline_wgts_file = self.__baseline_wgts_file
+        cam_cons_wgts_files = copy.copy(self.__cam_cons_wgts_files)
+        baseline_cons_wgts_file = self.__baseline_cons_wgts_file
 
         return {
             "test_wgts_file": cam_wgts_files,
             "baseline_wgts_file": baseline_wgts_file,
+            "test_cons_wgts_file": cam_cons_wgts_files,
+            "baseline_cons_wgts_file": baseline_cons_wgts_file,
         }
 
     # Create property needed to return the lat/lon regrid method to user:

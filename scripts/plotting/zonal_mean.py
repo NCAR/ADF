@@ -168,8 +168,6 @@ def zonal_mean(adfobj):
         if unstruct_plotting:
             #config["unstructured_plotting"] = unstruct_plotting
             unstructured = unstruct_plotting
-            #mesh_file = '/glade/campaign/cesm/cesmdata/inputdata/share/meshes/ne30pg3_ESMFmesh_cdf5_c20211018.nc'#adfobj.mesh_file
-            #kwargs["mesh_file"] = mesh_file
         else:
             unstructured = False
         #config["unstructured_plotting"] = unstructured
@@ -197,7 +195,7 @@ def zonal_mean(adfobj):
             # see AdfData._reference_files), so it is loaded with each case.
             pass
         else:
-            odata = adfobj.data.load_reference_regrid_da(base_name, var)
+            odata = adfobj.data.load_reference_regrid_da(var)
             #Check if regridded file exists, if not plot the test case(s) on their own
             if odata is None:
                 dmsg = f"\t    WARNING: No regridded baseline file for {base_name} for variable `{var}`, plotting the test case(s) only."
@@ -219,6 +217,8 @@ def zonal_mean(adfobj):
                 odata = None
             # End if
         # End if
+
+        shared_ref = (odata, has_lat_ref, has_lev_ref)
 
         #Loop over model cases:
         for case_idx, case_name in enumerate(adfobj.data.case_names):
@@ -244,6 +244,14 @@ def zonal_mean(adfobj):
                     case_name, var, **vres
                 )
             else:
+                odata, has_lat_ref, has_lev_ref = shared_ref
+                if has_ref_var and adfobj.data.get_ref_on_case_grid_file(case_name, var):
+                    # This case is on a coarser grid than the reference, so the
+                    # regridding step put the reference onto the case's grid:
+                    case_ref = adfobj.data.load_reference_regrid_da(var, test_case=case_name)
+                    if case_ref is not None:
+                        odata = case_ref
+                        has_lat_ref, has_lev_ref = utils.zm_validate_dims(odata)
                 mdata = adfobj.data.load_regrid_da(case_name, var)
             # End if
 
@@ -360,6 +368,12 @@ def zonal_mean(adfobj):
                 def make_plot(wks, log_p):
                     """Test vs baseline, or whichever of the two has data."""
                     if (mdata is not None) and (case_odata is not None):
+                        # Log the grid the panels are compared on, and how
+                        # each side got onto it:
+                        adfobj.data.log_regrid_note(
+                            "zonal_mean", case_name, var,
+                            unstructured_plotting=vres.get("unstructured_plotting", False),
+                        )
                         pf.plot_zonal_mean_and_save(adfobj, wks, case_nickname, adfobj.data.ref_nickname,
                                                     [syear_cases[case_idx],eyear_cases[case_idx]],
                                                     [syear_baseline,eyear_baseline],
@@ -418,10 +432,10 @@ def _mesh_reference(adfobj, base_name, var, vres, test_case):
     vres.pop("wgt_base", None)
     kwargs = dict(vres, mesh_file=adfobj.mesh_files["baseline_mesh_file"])
     odataset = adfobj.data.load_reference_regrid_dataset(
-        base_name, var, test_case=test_case, **kwargs
+        var, test_case=test_case, **kwargs
     )
     odata = None if odataset is None else adfobj.data.load_reference_regrid_da(
-        base_name, var, test_case=test_case, **kwargs
+        var, test_case=test_case, **kwargs
     )
     if odata is None:
         # e.g. a reference on another mesh, which the regridding step skips:

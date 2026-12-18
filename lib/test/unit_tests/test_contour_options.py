@@ -8,7 +8,8 @@ check each form is used as written, that settings outside a plot type's
 section still apply, and that a bad setting falls back rather than raising.
 
 NOTE: these import matplotlib, cartopy and the rest of the plotting stack, so
-they are skipped in CI, which installs only PyYAML and pytest.
+they need the full ADF environment, which CI runs them in (see
+ADF_unit_tests.yaml).
 """
 
 import os.path
@@ -141,6 +142,44 @@ class PercentDifferenceOptionsTestRoutine(unittest.TestCase):
         cp_info = self._prep(pct_diff_contour_range=[0, 10])
         self.assertEqual(cp_info["levels_pctdiff"][0], -100)
         self.assertEqual(cp_info["cmap_pctdiff"], "PuOr_r")
+
+    def _bin_colors(self, cp_info):
+        """The color each percent-difference bin is drawn in."""
+        levels = np.asarray(cp_info["levels_pctdiff"], dtype=float)
+        centers = (levels[:-1] + levels[1:]) / 2
+        cmap = plotting_utils.colormap_object(cp_info["cmap_pctdiff"])
+        return [tuple(c) for c in cmap(cp_info["norm_pctdiff"](centers))]
+
+    def test_small_ncl_colormap_uses_all_its_colors(self):
+        """
+        A 16-color NCL colormap with the 22 default bins is spread over the
+        bins, rather than drawing nearly all of them in its last color.
+        """
+        cp_info = self._prep(pct_diff_colormap="amwg_blueyellowred")
+        colors = self._bin_colors(cp_info)
+        self.assertEqual(len(colors), 22)
+        self.assertGreaterEqual(len(set(colors)), 16)
+        self.assertNotEqual(colors[0], colors[-1])
+        # The middle bins are not the colormap's last color:
+        self.assertNotEqual(colors[len(colors) // 2], colors[-1])
+
+    def test_small_colormap_with_fewer_bins_keeps_its_colors(self):
+        """With no more bins than colors, the colormap's own colors are used."""
+        cp_info = self._prep(
+            pct_diff_colormap="amwg_blueyellowred",
+            pct_diff_contour_range=[-50, 60, 10],
+        )
+        cmap = plotting_utils.colormap_object(cp_info["cmap_pctdiff"])
+        self.assertEqual(cmap.N, 16)
+        self.assertEqual(cp_info["norm_pctdiff"].Ncmap, 16)
+        colors = self._bin_colors(cp_info)
+        self.assertEqual(len(set(colors)), len(colors))
+
+    def test_matplotlib_colormap_unchanged(self):
+        """A 256-color matplotlib colormap is passed through by name."""
+        cp_info = self._prep(pct_diff_colormap="RdBu")
+        self.assertEqual(cp_info["cmap_pctdiff"], "RdBu")
+        self.assertEqual(cp_info["norm_pctdiff"].Ncmap, 256)
 
 
 # Run unit tests if this script is called directly:

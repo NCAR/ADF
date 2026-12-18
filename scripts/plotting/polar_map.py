@@ -38,8 +38,8 @@ def process_seasonal_data(mdata, odata, season, comp="atm"):
     season : str
         season (JJA, DJF, MAM, SON)
     comp : str, optional
-        model component; for land ("lnd") the percent difference is left
-        blank where the baseline is ~zero, instead of being set to 0
+        model component; no longer changes the percent difference, which is
+        blank where the baseline is ~zero for every component
 
     Returns
     -------
@@ -54,22 +54,36 @@ def process_seasonal_data(mdata, odata, season, comp="atm"):
     
     # Calculate differences
     dseason = mseason - oseason
-    dseason.attrs['units'] = mseason.attrs['units']
+    # Some CAM fields (e.g. AODVISdn) are written with no units at all:
+    if "units" in mseason.attrs:
+        dseason.attrs["units"] = mseason.attrs["units"]
     
-    # Calculate percent change
-    if comp == "lnd":
-        pseason = utils.pct_change(mseason, oseason)
-    else:
-        pseason = (mseason - oseason) / np.abs(oseason) * 100.0
-    pseason.attrs['units'] = '%'
-    pseason = pseason.where(np.isfinite(pseason), np.nan)
-    if comp != "lnd":
-        pseason = pseason.fillna(0.0)
+    # Percent change, blank where the baseline is ~zero (see utils.pct_change),
+    # for land and atmosphere alike: a blank cell, not 0 ("no change"):
+    pseason = utils.pct_change(mseason, oseason)
     
     return mseason, oseason, dseason, pseason
 
 def polar_map(adfobj):
-    """Generate polar maps of model fields with continental overlays."""
+    """Generate polar maps of model fields with continental overlays.
+
+    Parameters
+    ----------
+    adfobj : AdfDiag
+        The diagnostics object that contains all the configuration information.
+
+    Returns
+    -------
+    None
+        Produces plots and saves files.
+
+    Notes
+    -----
+    The header Mean/Max/Min of the test and reference panels come from
+    ``adfobj.data.header_stats`` over the polar cap (``pf.polar_domain``): over
+    the cells both fields cover, and from the native grid for a native case
+    drawn on lat/lon.
+    """
     #Notify user that script has started:
     msg = "\n  Generating polar maps..."
     print(f"{msg}\n  {'-' * (len(msg)-3)}")
@@ -263,8 +277,8 @@ def polar_map(adfobj):
             # see AdfData._reference_files), so it is loaded with the case:
             ref_by_case = {}
         else:
-            odataset = adfobj.data.load_reference_regrid_dataset(base_name, var, **kwargs)
-            odata = adfobj.data.load_reference_regrid_da(base_name, var, **kwargs)
+            odataset = adfobj.data.load_reference_regrid_dataset(var, **kwargs)
+            odata = adfobj.data.load_reference_regrid_da(var, **kwargs)
             if odataset is None or odata is None:
                 print(f"\t    WARNING: No reference data found for {var}")
                 continue
@@ -273,6 +287,10 @@ def polar_map(adfobj):
             if not all(utils.validate_dims(odata, ["lat", "lon"]).values()):
                 print(f"\t    WARNING: Reference data for {var} missing lat/lon dimensions, polar map plotting skipped.")
                 continue
+            shared_odata = odata
+            # A case on a coarser grid than the reference gets the reference
+            # on its own grid, loaded with the case:
+            ref_by_case = {}
 
         # Process each case
         for plot in plot_info:
@@ -296,8 +314,8 @@ def polar_map(adfobj):
                 if case_name not in ref_by_case:
                     rkw = dict(kwargs, test_case=case_name,
                                mesh_file=adfobj.mesh_files["baseline_mesh_file"])
-                    odataset = adfobj.data.load_reference_regrid_dataset(base_name, var, **rkw)
-                    odata = adfobj.data.load_reference_regrid_da(base_name, var, **rkw)
+                    odataset = adfobj.data.load_reference_regrid_dataset(var, **rkw)
+                    odata = adfobj.data.load_reference_regrid_da(var, **rkw)
                     ref_by_case[case_name] = None if odataset is None or odata is None else (
                         odata, utils.cell_weights(odataset, adfobj.model_component))
                 if ref_by_case[case_name] is None:
@@ -323,6 +341,15 @@ def polar_map(adfobj):
                 # lat/lon case was put onto it):
                 wgt = utils.cell_weights(mdataset, adfobj.model_component)
             else:
+                odata = shared_odata
+                if adfobj.data.get_ref_on_case_grid_file(case_name, var):
+                    # This case is on a coarser grid than the reference, so the
+                    # regridding step put the reference onto the case's grid:
+                    if case_name not in ref_by_case:
+                        ref_by_case[case_name] = adfobj.data.load_reference_regrid_da(
+                            var, test_case=case_name, **kwargs)
+                    if ref_by_case[case_name] is not None:
+                        odata = ref_by_case[case_name]
                 mdata = adfobj.data.load_regrid_da(case_name, var, **kwargs)
                 """#Skip this variable/case if the regridded climo file doesn't exist:
                 if mdata is None:
@@ -413,10 +440,25 @@ def polar_map(adfobj):
                 comp=adfobj.model_component,
             )
 
+            # Header numbers for the test and reference panels: over the cells
+            # where both have data, and from the native grid for a native case
+            # drawn on lat/lon (native-grid plots already weight by cell area):
+            vres["panel_stats"] = None
+            if not unstructured:
+                vres["panel_stats"] = adfobj.data.header_stats(
+                    case_name, var, plot['season'], mseason, oseason,
+                    lev=vres.get("lev") if has_lev else None,
+                    domain=pf.polar_domain(get_hemisphere(plot['hemi'])),
+                )
+
             # Create plot
             if plot['path'].exists():
                 plot['path'].unlink()
 
+            # Log the grid the panels are compared on, and how each side got onto it:
+            adfobj.data.log_regrid_note(
+                "polar_map", case_name, var, unstructured_plotting=unstructured
+            )
             pf.make_polar_plot(adfobj, 
                 plot['path'], test_nicknames[case_idx], base_nickname,
                 [syear_cases[case_idx], eyear_cases[case_idx]],

@@ -1,3 +1,12 @@
+"""
+Tables of global-mean statistics for each case, and their differences.
+
+Formerly ``amwg_table`` (atmosphere) and ``lmwg_table`` (land); config files
+listing either old name still run this script.  The tables keep their
+component names: ``amwg_table_<case>.csv``, or ``lmwg_table_<case>.csv`` for
+land cases.
+"""
+
 import numpy as np
 import xarray as xr
 import sys
@@ -8,7 +17,7 @@ import warnings  # use to warn user about missing files.
 try:
     import scipy.stats as stats # for easy linear regression and testing
 except ImportError:
-    print("Scipy module does not exist in python path, but is needed for amwg_table.")
+    print("Scipy module does not exist in python path, but is needed for statistics_table.")
     print("Please install module, e.g. 'pip install scipy'.")
     sys.exit(1)
 #End except
@@ -16,12 +25,12 @@ except ImportError:
 try:
     import pandas as pd
 except ImportError:
-    print("Pandas module does not exist in python path, but is needed for amwg_table.")
+    print("Pandas module does not exist in python path, but is needed for statistics_table.")
     print("Please install module, e.g. 'pip install pandas'.")
     sys.exit(1)
 #End except
 
-def amwg_table(adf):
+def statistics_table(adf):
 
     """
     Main function goes through series of steps:
@@ -48,6 +57,12 @@ def amwg_table(adf):
 
     Both tables use the time series years ("adf.ts_yrs"), which may cover more
     than the climatology years ("adf.climo_yrs").
+
+    A case on a native grid (CAM "ncol", CLM "lndgrid") is averaged on that
+    grid, weighted by its own cell areas ('area', with 'landfrac' for land),
+    in both plotting modes: its native time series are read even when the
+    ADF made gridded copies for the lat/lon plots.  Interpolating first
+    changes the means (most for small residuals such as RESTOM).
 
     Description of needed inputs from ADF:
 
@@ -149,7 +164,7 @@ def amwg_table(adf):
 
     #Cases run on pre-made climatologies alone have no time series to read;
     #they get no table, and the others still do:
-    if not adf.data.timeseries_available("amwg_table", any_case=True):
+    if not adf.data.timeseries_available("statistics_table", any_case=True):
         return
     #End if
 
@@ -201,9 +216,12 @@ def amwg_table(adf):
             continue
         #End if
 
-        #Generate input file path (the "gridded" copy of native-grid time
-        #series, where the ADF made one):
-        input_location = adf.data.timeseries_dir(case_name, input_ts_locs[case_idx])
+        #Generate input file path.  A native-grid case is averaged on its own
+        #grid with its own cell areas, so its native time series are read even
+        #when the ADF made gridded copies for the lat/lon plots:
+        input_location = Path(input_ts_locs[case_idx])
+        #The baseline, when there is one, was appended last:
+        is_baseline = (not adf.compare_obs) and (case_idx == len(case_names) - 1)
 
         #Check that time series input directory actually exists:
         if not input_location.is_dir():
@@ -240,7 +258,9 @@ def amwg_table(adf):
 
             #Create list of time series files present for variable:
             ts_filenames = f'{case_name}.*.{var}.*nc'
-            ts_files = utils.find_ts_files(input_location, ts_filenames)
+            var_location = adf.data.timeseries_dir(case_name, input_location, var,
+                                                   baseline=is_baseline, skip_gridded_copy=True)
+            ts_files = utils.find_ts_files(var_location, ts_filenames)
 
             #Keep only the files needed for this case's years, so that a
             #directory holding more than one set for the same variable
@@ -418,14 +438,23 @@ def amwg_table(adf):
     #----------------------------
     #Check if observations are being compared to, if so skip table comparison...
     if not adf.get_basic_info("compare_obs"):
-        #Check if all tables were created to compare against, if not, skip table comparison...
-        if len(csv_list) != len(case_names):
-            print("\tNot enough cases to compare, skipping comparison table...")
+        #The baseline was appended last, and its table went to its own output location:
+        base_csv = Path(output_locs[len(case_names) - 1]) / f"{table_prefix}_{case_names[-1]}.csv"
+        if base_csv not in csv_list:
+            print("\tNo baseline table to compare against, skipping comparison tables...")
         else:
-            #Create comparison table for both cases
-            print("\n  Making comparison table...")
-            _df_comp_table(adf, output_location, case_names, table_prefix)
-            print("  ... Comparison table has been generated successfully")
+            #One comparison table per test case, in that case's output location:
+            for case_idx, case_name in enumerate(case_names[:-1]):
+                case_loc = Path(output_locs[case_idx])
+                case_csv = case_loc / f"{table_prefix}_{case_name}.csv"
+                if case_csv not in csv_list:
+                    print(f"\tNo table for '{case_name}', skipping its comparison table...")
+                    continue
+                #End if
+                print(f"\n  Making comparison table for '{case_name}'...")
+                _df_comp_table(adf, case_loc, case_csv, base_csv, case_name, table_prefix)
+                print("  ... Comparison table has been generated successfully")
+            #End for
         #End if
     else:
         print(" No comparison table will be generated due to running against obs.")
@@ -455,8 +484,9 @@ def _get_row_vals(data):
         formatter = ".3f"
 
     data_sample = len(data)
-    data_std = float(data.std())
-    data_sem = data_std / data_sample
+    #Sample standard deviation (ddof=1), as the standard error wants:
+    data_std = float(data.std(ddof=1))
+    data_sem = data_std / np.sqrt(data_sample)
     data_ci = data_sem * 1.96  # https://en.wikipedia.org/wiki/Standard_error
     data_trend = stats.linregress(data.year, data.values)
 
@@ -470,16 +500,27 @@ def _get_row_vals(data):
 
 #####
 
-def _df_comp_table(adf, output_location, case_names, table_prefix="amwg_table"):
+def _df_comp_table(adf, output_location, case, baseline, case_name, table_prefix="amwg_table"):
+    """Write and post the table comparing one test case with the baseline.
+
+    Parameters
+    ----------
+    adf : AdfDiag
+        The diagnostics object.
+    output_location : pathlib.Path
+        Directory the comparison table is written to (the test case's).
+    case : pathlib.Path
+        The test case's table (CSV).
+    baseline : pathlib.Path
+        The baseline's table (CSV).
+    case_name : str
+        Name of the test case, which the website files the table under.
+    table_prefix : str, optional
+        Prefix of the table file names.
+    """
     import pandas as pd
 
     output_csv_file_comp = output_location / f"{table_prefix}_comp.csv"
-
-    # * * * * * * * * * * * * * * * * * * * * * * * * * * * *
-    #This will be for single-case for now (case_names[0]),
-    #will need to change to loop as multi-case is introduced
-    case = output_location/f"{table_prefix}_{case_names[0]}.csv"
-    baseline = output_location/f"{table_prefix}_{case_names[-1]}.csv"
 
     #Read in test case and baseline dataframes:
     df_case = pd.read_csv(case)
@@ -502,7 +543,7 @@ def _df_comp_table(adf, output_location, case_names, table_prefix="amwg_table"):
     df_comp.to_csv(output_csv_file_comp, header=cols_comp, index=False)
 
     #Add comparison table dataframe to website (if enabled):
-    adf.add_website_data(df_comp, "Case Comparison", case_names[0], plot_type="Tables")
+    adf.add_website_data(df_comp, "Case Comparison", case_name, plot_type="Tables")
 
 ##############
 #END OF SCRIPT

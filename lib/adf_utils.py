@@ -28,16 +28,24 @@ cell_weights(dset, comp="atm")
     normalized native-grid cell weights: area, or area * landfrac for land
 spatial_average_lnd(indata, weights, spatial_dims=None)
     Compute a land spatial average with normalized (area * landfrac) weights
-pct_change(case, base, rel_tol=1e-6)
-    percent change, masked where baseline is ~zero
+pct_change(case, base, min_frac=PCT_MIN_BASE_FRAC)
+    percent change, blank where the baseline is ~zero
+pct_change_of_means(case, base, weights=None)
+    percent change of the area means, for the header of a percent panel
 wgt_rmse(fld1, fld2, wgt):
     Calculate the area-weighted RMSE.
 annual_mean(data, whole_years=False, time_name='time'):
     Calculate annual averages from time series data.
 seasonal_mean(data, season=None, is_climo=None):
     Calculates the time-weighted seasonal average (or average over all time).
+seasonal_diffs(test_data, ref_data, season):
+    Seasonal means of two climatologies, their difference and percent difference.
 domain_stats(data, domain):
     Provides statistics in specified region.
+nearest_cells(cell_lat, cell_lon, grid_lat, grid_lon)
+    nearest lat/lon grid cell to each of a set of points (native cell centres)
+overlap_mask(test, ref), overlap_stats(values, weights, keep=None)
+    where both fields have data, and a map header's mean/max/min over it
 pres_from_hybrid(psfc, hya, hyb, p0=100000.):
     Converts a hybrid level to a pressure
 vert_remap(x_mdl, p_mdl, plev)
@@ -102,7 +110,9 @@ from adf_file_utils import (
     describe_dir_problem,
     find_ts_files,
     missing_year_ranges,
+    newer_inputs,
     pick_hist_str,
+    stale_note,
     select_ts_files,
     ts_files_overlap,
     ts_file_span,
@@ -997,27 +1007,256 @@ def cell_weights(dset, comp="atm"):
     return normalize_weights(wgt.fillna(0))
 
 
-def pct_change(case, base, rel_tol=1e-6):
-    """Percent change (case - base) / |base| * 100, masked where |base| is ~zero.
+#: Native (unstructured) horizontal dimensions, as in the regridding script.
+NATIVE_DIMS = ("ncol", "ncols", "lndgrid", "n_face")
+
+#: Mean cell areas within this fraction of each other count as the same
+#: resolution (see :func:`coarser_grid`).
+RESOLUTION_TOLERANCE = 0.10
+
+
+def mean_cell_area(obj):
+    """Mean horizontal cell area of the grid `obj` is on, in steradians.
+
+    A lat/lon grid's cells are bounded half-way between the centres (the outer
+    rows at the poles when the grid reaches them), so a regional grid gets its
+    own cell size.  A native grid is taken to cover the sphere, each cell an
+    equal share of it, which is the mean whatever the cell shapes.
+
+    Parameters
+    ----------
+    obj : xarray.Dataset or xarray.DataArray
+        Data with ``lat`` and ``lon`` dimensions, or a native dimension
+        (``ncol``, ``ncols``, ``lndgrid`` or ``n_face``).
+
+    Returns
+    -------
+    float or None
+        The mean cell area, or ``None`` when the grid is not recognised.
+    """
+    dims = getattr(obj, "sizes", {})
+    for dim in NATIVE_DIMS:
+        if dims.get(dim):
+            return 4.0 * np.pi / dims[dim]
+    if not ("lat" in dims and "lon" in dims) or dims["lat"] < 2 or dims["lon"] < 2:
+        return None
+
+    def edges(centres, lo, hi):
+        centres = np.sort(np.asarray(centres, dtype=float))
+        mid = 0.5 * (centres[1:] + centres[:-1])
+        first = centres[0] - (mid[0] - centres[0])
+        last = centres[-1] + (centres[-1] - mid[-1])
+        return np.clip(np.concatenate([[first], mid, [last]]), lo, hi)
+
+    lat_e = np.deg2rad(edges(obj["lat"].values, -90.0, 90.0))
+    lon_c = np.asarray(obj["lon"].values, dtype=float)
+    lon_e = edges(lon_c, -np.inf, np.inf)
+    # A global grid wraps around: its longitudes span 360 degrees in all.
+    lon_span = min(lon_e[-1] - lon_e[0], 360.0)
+    band = np.abs(np.diff(np.sin(lat_e))).sum()
+    return float(np.deg2rad(lon_span) * band / (dims["lat"] * dims["lon"]))
+
+
+def coarser_grid(test, ref, tol=RESOLUTION_TOLERANCE):
+    """Which of two grids is clearly coarser, by mean cell area.
+
+    Comparisons are made on the coarser grid of the two: the finer one is
+    regridded onto it, so no field is interpolated to a resolution it does
+    not have.  Grids whose mean cell areas are within `tol` of each other
+    count as the same resolution.
+
+    Parameters
+    ----------
+    test, ref : xarray.Dataset or xarray.DataArray
+        The two data sets (see :func:`mean_cell_area`).
+    tol : float, optional
+        The relative difference in mean cell area below which neither grid is
+        coarser.
+
+    Returns
+    -------
+    str or None
+        ``"test"`` or ``"ref"`` for the coarser grid; ``None`` for a tie, or
+        when either grid is not recognised.
+    """
+    a_test = mean_cell_area(test)
+    a_ref = mean_cell_area(ref)
+    if not a_test or not a_ref:
+        return None
+    if a_test > a_ref * (1.0 + tol):
+        return "test"
+    if a_ref > a_test * (1.0 + tol):
+        return "ref"
+    return None
+
+
+def same_latlon_grid(a, b):
+    """Whether `a` and `b` are on the same lat/lon grid (same centres).
+
+    Parameters
+    ----------
+    a, b : xarray.Dataset or xarray.DataArray
+        Data with ``lat`` and ``lon`` coordinates.
+
+    Returns
+    -------
+    bool
+        True when both have the same latitudes and longitudes, to within 1e-6
+        degrees.
+    """
+    try:
+        lat_a, lat_b = np.asarray(a["lat"].values), np.asarray(b["lat"].values)
+        lon_a, lon_b = np.asarray(a["lon"].values), np.asarray(b["lon"].values)
+    except KeyError:
+        return False
+    return (
+        lat_a.shape == lat_b.shape
+        and lon_a.shape == lon_b.shape
+        and np.allclose(lat_a, lat_b, atol=1e-6)
+        and np.allclose(lon_a, lon_b, atol=1e-6)
+    )
+
+
+def grid_label(obj):
+    """A short name for the horizontal grid `obj` is on, for plots and notes.
+
+    Parameters
+    ----------
+    obj : xarray.Dataset or xarray.DataArray
+        Data on a lat/lon grid (``lat`` and ``lon`` dimensions) or on a native
+        grid (one of :data:`NATIVE_DIMS`).
+
+    Returns
+    -------
+    str
+        e.g. ``"192x288 lat/lon grid"`` or ``"21,600-cell native grid"``;
+        ``"unknown grid"`` when neither is found.
+    """
+    sizes = obj.sizes
+    if "lat" in sizes and "lon" in sizes:
+        return f"{sizes['lat']}x{sizes['lon']} lat/lon grid"
+    for dim in NATIVE_DIMS:
+        if dim in sizes:
+            return f"{sizes[dim]:,}-cell native grid"
+    return "unknown grid"
+
+
+# Percent changes are blanked where |baseline| is below this fraction of the
+# field's area-mean |baseline| (see pct_change):
+PCT_MIN_BASE_FRAC = 0.01
+
+
+def _area_weights(da):
+    """Area weights for `da` as a numpy array that broadcasts against `da.values`.
+
+    cos(latitude) for a field with a `lat` dimension, the mesh's face areas
+    for a uxarray field on `n_face`, and equal weights otherwise (e.g. a
+    meridional-mean profile along longitude).
+    """
+    if "lat" in da.dims:
+        shape = [1] * da.ndim
+        shape[da.dims.index("lat")] = da.sizes["lat"]
+        return np.cos(np.deg2rad(np.asarray(da["lat"].values, dtype=float))).reshape(
+            shape
+        )
+    if "n_face" in da.dims and getattr(da, "uxgrid", None) is not None:
+        shape = [1] * da.ndim
+        shape[da.dims.index("n_face")] = da.sizes["n_face"]
+        return np.asarray(da.uxgrid.face_areas.values, dtype=float).reshape(shape)
+    return np.ones([1] * da.ndim)
+
+
+def _weighted_nanmean(vals, wgt):
+    """Weighted mean of `vals` over its finite entries (NaN if there are none)."""
+    wgt = np.broadcast_to(wgt, vals.shape)
+    ok = np.isfinite(vals)
+    wsum = wgt[ok].sum()
+    return float((vals[ok] * wgt[ok]).sum() / wsum) if wsum > 0 else np.nan
+
+
+def pct_change(case, base, min_frac=PCT_MIN_BASE_FRAC):
+    """Percent change 100 * (case - base) / |base|, blank where |base| is ~zero.
 
     Parameters
     ----------
     case, base : xr.DataArray or ux.UxDataArray
-        fields to compare, with matching shapes
-    rel_tol : float, optional
-        values of |base| smaller than rel_tol * max(|base|) are treated as zero;
-        relative so that it works for any variable's units
+        test and baseline fields, with matching shapes
+    min_frac : float, optional
+        cells where |base| is below `min_frac` times the area-weighted mean of
+        |base| (over the cells with data) are set to NaN, as are cells where the
+        result is not finite.  Relative to the field's own magnitude, so it works
+        for any variable's units.  0 blanks only a zero baseline.
 
     Returns
     -------
-    same type as inputs
-        percent change, NaN where the baseline is ~zero (avoids divide-by-zero
-        warnings and very large values that distort the color scale)
+    same type as `case`
+        the percent change, with units "%": on the same mesh for native
+        fields, and on the common coordinates of the two (as `case - base`)
+        for lat/lon ones
+
+    Notes
+    -----
+    A baseline close to zero (no sea ice, a flux that changes sign, a dry
+    region) makes the percent change arbitrarily large, so a handful of cells
+    can dominate the panel's statistics (C01: SHFLX against OAFlux had a
+    baseline of 7e-15 W/m2 and a mean of -1e11 %).  Those cells are left blank.
     """
-    abs_base = np.abs(base)
-    thresh = rel_tol * float(abs_base.max())
-    denom = abs_base.where(abs_base > thresh)
-    return (case - base) / denom * 100.0
+    if getattr(case, "uxgrid", None) is None and getattr(base, "uxgrid", None) is None:
+        # On their common coordinates, as `case - base` would be:
+        case, base = xr.align(case, base, join="inner")
+    if case.shape != base.shape:
+        raise ValueError("pct_change: case and base must have the same shape")
+    b = np.asarray(base.values, dtype=float)
+    abs_b = np.abs(b)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        vals = (np.asarray(case.values, dtype=float) - b) / abs_b * 100.0
+    thresh = min_frac * _weighted_nanmean(abs_b, _area_weights(base))
+    vals = np.where(np.isfinite(vals) & (abs_b > thresh), vals, np.nan)
+    out = case.copy(deep=True)
+    out.values = vals
+    out.attrs = dict(case.attrs)
+    out.attrs["long_name"] = f"Percent difference ({case.name})"
+    out.attrs["units"] = "%"
+    return out
+
+
+def pct_change_of_means(case, base, weights=None):
+    """Percent change of the area means: 100 * (mean(case) - mean(base)) / |mean(base)|.
+
+    The headline number for a percent-difference panel: unlike the mean of the
+    per-cell percent changes, it is not swamped by cells with a tiny baseline.
+
+    Parameters
+    ----------
+    case, base : xr.DataArray or ux.UxDataArray
+        test and baseline fields, with matching shapes
+    weights : array-like, optional
+        area weights that broadcast against the fields; by default cos(lat), or
+        the mesh's face areas for a native field (see `_area_weights`)
+
+    Returns
+    -------
+    float
+        the percent change, over the cells where both fields have data; NaN if
+        the baseline mean is zero or there are no such cells
+    """
+    a = np.asarray(case.values, dtype=float)
+    b = np.asarray(base.values, dtype=float)
+    if weights is None:
+        wgt = _area_weights(base)
+    elif isinstance(weights, xr.DataArray):
+        # e.g. cos(lat) along `lat` only, or native cell weights on `n_face`:
+        wgt = np.asarray(
+            xr.DataArray(weights).broadcast_like(xr.DataArray(base)).values, dtype=float
+        )
+    else:
+        wgt = np.asarray(weights, dtype=float)
+    both = np.isfinite(a) & np.isfinite(b)
+    mean_a = _weighted_nanmean(np.where(both, a, np.nan), wgt)
+    mean_b = _weighted_nanmean(np.where(both, b, np.nan), wgt)
+    if not np.isfinite(mean_b) or mean_b == 0:
+        return np.nan
+    return 100.0 * (mean_a - mean_b) / abs(mean_b)
 
 
 def wgt_rmse(fld1, fld2, wgt):
@@ -1253,7 +1492,7 @@ def seasonal_mean(data, season=None, is_climo=None):
 #######
 
 
-def array_diff(a, b, percent=False, fill_nan=None, rel_tol=None):
+def array_diff(a, b, percent=False, fill_nan=None, min_frac=PCT_MIN_BASE_FRAC):
     """
     Compute difference or percent difference between two data arrays
 
@@ -1267,9 +1506,9 @@ def array_diff(a, b, percent=False, fill_nan=None, rel_tol=None):
         If True, compute percent difference
     fill_nan : float or None
         If set, replace NaNs with this value
-    rel_tol : float or None
-        Percent difference only: if set, the result is NaN where |b| is smaller
-        than rel_tol * max(|b|), i.e. where the baseline is ~zero (see `pct_change`)
+    min_frac : float, optional
+        Percent difference only: the result is NaN where |b| is below min_frac
+        times the area-mean |b|, or where it is not finite (see `pct_change`)
 
     Returns
     -------
@@ -1288,14 +1527,7 @@ def array_diff(a, b, percent=False, fill_nan=None, rel_tol=None):
         )
 
     if percent:
-        if hasattr(a, "uxgrid"):
-            with np.errstate(divide="ignore", invalid="ignore"):
-                vals = (a.values - b.values) / np.abs(b.values) * 100.0
-        else:
-            vals = (a.values - b.values) / np.abs(b.values) * 100.0
-        if rel_tol is not None:
-            abs_b = np.abs(b.values)
-            vals = np.where(abs_b > rel_tol * np.nanmax(abs_b), vals, np.nan)
+        vals = pct_change(a, b, min_frac=min_frac).values
     else:
         vals = a.values - b.values
 
@@ -1311,6 +1543,54 @@ def array_diff(a, b, percent=False, fill_nan=None, rel_tol=None):
         out.attrs["units"] = "%"
 
     return out
+
+
+def seasonal_diffs(test_data, ref_data, season):
+    """Seasonal means of two climatologies, their difference and percent difference.
+
+    Parameters
+    ----------
+    test_data : xarray.DataArray
+        test case climatology, with 12 months on a ``time`` or ``month`` dimension
+    ref_data : xarray.DataArray
+        reference (baseline or observations) climatology, same layout as `test_data`
+    season : str
+        season to average, one of ANN, DJF, JJA, MAM, SON
+
+    Returns
+    -------
+    test_season : xarray.DataArray
+        month-length weighted seasonal mean of `test_data`
+    ref_season : xarray.DataArray
+        month-length weighted seasonal mean of `ref_data`
+    diff_season : xarray.DataArray
+        ``test_season - ref_season``, with the units of `test_data` when it has any
+    pct_season : xarray.DataArray
+        ``100 * diff_season / abs(ref_season)``, in units of ``%``
+
+    Notes
+    -----
+    Points where the percent difference cannot be computed -- masked or
+    missing in either field, or a reference value of zero -- are left
+    missing (NaN), so that they plot as blank rather than as 0%.
+    """
+    test_season = seasonal_mean(test_data, season=season, is_climo=True)
+    ref_season = seasonal_mean(ref_data, season=season, is_climo=True)
+
+    diff_season = test_season - ref_season
+    # Some CAM fields (e.g. AODVISdn) are written with no units at all.
+    if "units" in test_season.attrs:
+        diff_season.attrs["units"] = test_season.attrs["units"]
+
+    pct_season = diff_season / np.abs(ref_season) * 100.0
+    # Dividing by a zero reference gives +/-inf; treat it like a masked point.
+    pct_season = pct_season.where(np.isfinite(pct_season))
+    pct_season.attrs["units"] = "%"
+
+    return test_season, ref_season, diff_season, pct_season
+
+
+#######
 
 
 # Polar Plot functions
@@ -1392,6 +1672,91 @@ def domain_stats(data, domain, unstructured=False):
     x_region_min = x_region.min().item()
     x_region_max = x_region.max().item()
     return x_region_mean, x_region_max, x_region_min
+
+
+def nearest_cells(cell_lat, cell_lon, grid_lat, grid_lon):
+    """Index of the nearest cell of a lat/lon grid to each of a set of points.
+
+    Parameters
+    ----------
+    cell_lat, cell_lon : array-like
+        the points (e.g. native-grid cell centres), 1-D, in degrees
+    grid_lat, grid_lon : array-like
+        the lat/lon grid's 1-D coordinates, in degrees; longitudes may use
+        either 0-360 or -180-180, whatever the points use
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        ``(ilat, ilon)``: for each point, the index along `grid_lat` and
+        along `grid_lon` of the nearest grid cell (longitude is periodic)
+
+    Notes
+    -----
+    Nearest neighbour, coordinate by coordinate: for a regular or Gaussian
+    grid that is the grid cell the point falls in, which is all a mask
+    lookup (see :func:`overlap_stats`) needs.
+    """
+    cell_lat = np.asarray(cell_lat, dtype=float).ravel()
+    cell_lon = np.asarray(cell_lon, dtype=float).ravel()
+    grid_lat = np.asarray(grid_lat, dtype=float)
+    grid_lon = np.asarray(grid_lon, dtype=float)
+    ilat = np.abs(cell_lat[:, None] - grid_lat[None, :]).argmin(axis=1)
+    # Longitude differences wrapped to [-180, 180):
+    dlon = (cell_lon[:, None] - grid_lon[None, :] + 180.0) % 360.0 - 180.0
+    ilon = np.abs(dlon).argmin(axis=1)
+    return ilat, ilon
+
+
+def overlap_stats(values, weights, keep=None):
+    """Area-weighted mean, maximum and minimum over the cells kept.
+
+    The numbers in the header of a test or reference map, taken over the
+    cells where both fields have data (see :func:`overlap_mask`), so that the
+    two panels' means are over the same area.
+
+    Parameters
+    ----------
+    values : array-like
+        the field, any shape
+    weights : array-like
+        area weights that broadcast against `values` (cos(lat), or a native
+        grid's cell areas)
+    keep : array-like of bool, optional
+        the cells to use, broadcasting against `values`; by default every cell
+        with data
+
+    Returns
+    -------
+    tuple of float
+        ``(mean, max, min)``; NaNs when no cell is kept
+    """
+    vals = np.asarray(values, dtype=float)
+    wgt = np.broadcast_to(np.asarray(weights, dtype=float), vals.shape)
+    use = np.isfinite(vals) & np.isfinite(wgt)
+    if keep is not None:
+        use &= np.broadcast_to(np.asarray(keep, dtype=bool), vals.shape)
+    if not use.any() or wgt[use].sum() == 0:
+        return np.nan, np.nan, np.nan
+    mean = float((vals[use] * wgt[use]).sum() / wgt[use].sum())
+    return mean, float(vals[use].max()), float(vals[use].min())
+
+
+def overlap_mask(test, ref):
+    """Where both of two lat/lon fields have data.
+
+    Parameters
+    ----------
+    test, ref : xarray.DataArray
+        the test and reference fields on the same lat/lon grid, as plotted
+
+    Returns
+    -------
+    xarray.DataArray
+        bool, on the fields' common (lat, lon) coordinates
+    """
+    test, ref = xr.align(test, ref, join="inner")
+    return np.isfinite(test) & np.isfinite(ref)
 
 
 #
@@ -2106,8 +2471,130 @@ def regrid_atm_se_data_conservative(regridder, data_to_regrid, comp_grid="ncol")
     return regridded
 
 
+def gridded_ts_name(native_file):
+    """The "gridded" copy the ADF makes of a native-grid time series file.
+
+    Parameters
+    ----------
+    native_file : str or pathlib.Path
+        A native-grid time series file.
+
+    Returns
+    -------
+    pathlib.Path
+        ``<its directory>/gridded/<its name>_gridded.nc``.
+    """
+    native_file = Path(native_file)
+    return (
+        native_file.parent / "gridded" / native_file.name.replace(".nc", "_gridded.nc")
+    )
+
+
+def gridding_signature(wgts_file, method, latlon_file, keep_precision):
+    """The settings a native time series file is gridded with, as file attributes.
+
+    They are written into each gridded copy, so that a later run can tell
+    whether the copy was made the way it would make it now.
+
+    Parameters
+    ----------
+    wgts_file : str or pathlib.Path or None
+        The weights file used for the variable.
+    method : str or None
+        The regridding method used with it.
+    latlon_file : str or pathlib.Path or None
+        The CLM land-mask file, if any.
+    keep_precision : bool
+        Whether the gridded fields keep the native files' precision.
+
+    Returns
+    -------
+    dict
+        Global attribute names and (string) values.
+    """
+    return {
+        "adf_gridding_weights_file": str(wgts_file or ""),
+        "adf_gridding_method": str(method or ""),
+        "adf_gridding_latlon_file": str(latlon_file or ""),
+        "adf_gridding_keep_precision": "true" if keep_precision else "false",
+    }
+
+
+def gridded_copy_problem(native_file, gridded_file, signature):
+    """Why a gridded copy cannot stand in for its native time series file.
+
+    Parameters
+    ----------
+    native_file : str or pathlib.Path
+        The native-grid time series file.
+    gridded_file : str or pathlib.Path
+        Its gridded copy (see :func:`gridded_ts_name`).
+    signature : dict
+        The settings the copy should have been made with
+        (see :func:`gridding_signature`).
+
+    Returns
+    -------
+    str or None
+        A short reason, or ``None`` when the copy is up to date: it exists, is
+        not older than the native file, and records the same settings.
+    """
+    gridded_file = Path(gridded_file)
+    if not gridded_file.is_file():
+        return "it has no gridded copy"
+    # End if
+    if gridded_file.stat().st_mtime < Path(native_file).stat().st_mtime:
+        return "its gridded copy is older than the native file"
+    # End if
+    try:
+        with xr.open_dataset(gridded_file, decode_times=False) as gridded_ds:
+            attrs = dict(gridded_ds.attrs)
+    except (OSError, ValueError) as err:
+        return f"its gridded copy cannot be read ({err})"
+    # End try
+    problem = gridding_signature_problem(attrs, signature)
+    return f"its gridded copy {problem}" if problem else None
+
+
+def gridding_signature_problem(attrs, signature):
+    """How a file's recorded gridding settings differ from `signature`.
+
+    Parameters
+    ----------
+    attrs : dict
+        The file's global attributes.
+    signature : dict
+        The settings it should have been gridded with
+        (see :func:`gridding_signature`).
+
+    Returns
+    -------
+    str or None
+        e.g. "was made with another weights file ('a.nc', now 'b.nc')", or
+        ``None`` when every setting matches.
+    """
+    for key, wanted in signature.items():
+        found = attrs.get(key)
+        if found is None:
+            return "does not record how it was gridded"
+        # End if
+        if str(found) != wanted:
+            setting = key.replace("adf_gridding_", "").replace("_", " ")
+            return f"was made with another {setting} ('{found}', now '{wanted}')"
+        # End if
+    # End for
+    return None
+
+
 def grid_to_latlon(  # pylint: disable=too-many-positional-arguments
-    model_dataset, var_name, wgt_file, method=None, comp="atm", latlon_file=None
+    model_dataset,
+    var_name,
+    wgt_file,
+    method=None,
+    comp="atm",
+    latlon_file=None,
+    *,
+    keep_dtype=False,
 ):
     """Grid native-grid data (CAM ``ncol`` or CLM ``lndgrid``) to lat/lon with a weights file.
 
@@ -2128,6 +2615,10 @@ def grid_to_latlon(  # pylint: disable=too-many-positional-arguments
     latlon_file : str or pathlib.Path, optional
         Land only: a file on the target lat/lon grid holding its "landmask",
         used to mask the gridding and carried over to the result.
+    keep_dtype : bool, optional
+        Give the gridded fields the precision of the native ones (e.g. 32-bit
+        floats), instead of the 64-bit floats xesmf returns.  Halves the size
+        of the gridded files of 32-bit model output.  Default False.
 
     Returns
     -------
@@ -2216,6 +2707,18 @@ def grid_to_latlon(  # pylint: disable=too-many-positional-arguments
             # leave NaNs.
             rgdata["landmask"] = (("lat", "lon"), latlon_landmask.values)
         # End if
+    # End if
+
+    # xesmf returns 64-bit floats; optionally go back to the native precision:
+    if keep_dtype:
+        for name in native:
+            if name in rgdata.data_vars:
+                native_dtype = model_dataset[name].dtype
+                if native_dtype.kind == "f" and rgdata[name].dtype != native_dtype:
+                    rgdata[name] = rgdata[name].astype(native_dtype)
+                # End if
+            # End if
+        # End for
     # End if
 
     # calculate area
@@ -2420,6 +2923,72 @@ def apply_mesh_weights(data, weights_file, mesh):
         attrs=dict(data.attrs, remap_method=f"ESMF {Path(weights_file).name}"),
     )
     return ux.UxDataArray(out, uxgrid=grid)
+
+
+def ts_time_chunk(ds, var_name, target_bytes=256e6):
+    """Time steps per dask chunk so that one chunk of ``ds[var_name]`` is ~`target_bytes`.
+
+    Used to grid long, high-frequency time series a block of time steps at a
+    time instead of all at once.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        The dataset holding the variable.
+    var_name : str
+        The variable whose size sets the chunk.
+    target_bytes : float, optional
+        Approximate size of one chunk, in bytes (default 256 MB).
+
+    Returns
+    -------
+    int or None
+        The number of time steps per chunk (at least 1), or None if the
+        variable has no time dimension.
+    """
+    data = ds[var_name]
+    if "time" not in data.dims or data.sizes["time"] == 0:
+        return None
+    # End if
+    bytes_per_step = data.dtype.itemsize * (data.size // data.sizes["time"])
+    return max(1, int(target_bytes // max(1, bytes_per_step)))
+
+
+def chunk_native_in_time(ds, var_name, target_bytes=256e6):
+    """Put the native-grid fields of `ds` in dask chunks of time steps.
+
+    Only the fields on the native grid ("ncol" or "lndgrid") are chunked,
+    with `ts_time_chunk` steps per chunk.  Everything else (time bounds,
+    date, hybrid coefficients, ...) is small and left as it is: xarray
+    cannot write chunked datetime arrays, such as decoded time bounds, whose
+    encoding gives units but no dtype.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        A native-grid time series.
+    var_name : str
+        The time series' variable, whose size sets the chunk.
+    target_bytes : float, optional
+        Approximate size of one chunk of `var_name`, in bytes (default 256 MB).
+
+    Returns
+    -------
+    xarray.Dataset
+        `ds`, with its native-grid fields chunked (or unchanged if
+        `var_name` has no time dimension).
+    """
+    time_chunk = ts_time_chunk(ds, var_name, target_bytes)
+    if not time_chunk:
+        return ds
+    # End if
+    chunked = ds.copy()
+    for name, data in ds.data_vars.items():
+        if "time" in data.dims and {"ncol", "lndgrid"} & set(data.dims):
+            chunked[name] = data.chunk({"time": time_chunk})
+        # End if
+    # End for
+    return chunked
 
 
 def calc_area(rgdata):

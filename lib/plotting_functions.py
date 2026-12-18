@@ -163,7 +163,168 @@ def raster_with_mapping(uxda, ax):
     return uxda.to_raster(ax=ax, pixel_mapping=pixel_mapping)
 
 
+def _raster_colors(cmap, norm, contour_levs, extend="neither"):
+    """Colormap and norm that color a native-grid raster as contourf colors lat/lon.
+
+    Parameters
+    ----------
+    cmap : str or matplotlib.colors.Colormap
+        the panel's colormap, as from :func:`plotting_utils.prep_contour_plot`
+    norm : matplotlib.colors.Normalize or None
+        the panel's norm, as given to ``contourf`` for a lat/lon field;
+        ``None`` maps the levels linearly
+    contour_levs : numpy.ndarray
+        sorted, unique contour levels (at least two)
+    extend : {"neither", "min", "max", "both"}, optional
+        whether values beyond the first or last level get the colormap's
+        under or over color, as for ``contourf``
+
+    Returns
+    -------
+    tuple
+        ``(cmap, norm)``: a colormap with one color per band between levels
+        (plus the under/over colors) and the matching
+        :class:`matplotlib.colors.BoundaryNorm`, which also gives the colorbar
+        its extension arrows.
+
+    Notes
+    -----
+    ``contourf`` colors each band with ``cmap(norm(midpoint))``.  A raster
+    drawn with a plain linear norm instead spreads the colormap evenly over
+    the range, which ignores the configured levels: the default % levels are
+    packed near zero, so a 5-10% change came out almost white on the mesh
+    while the lat/lon panel colored it clearly.
+    """
+    cmap_obj = mpl.colormaps[cmap] if isinstance(cmap, str) else cmap
+    levels = np.asarray(contour_levs, dtype=float)
+    if norm is None:
+        norm = mpl.colors.Normalize(vmin=levels[0], vmax=levels[-1])
+    colors = list(cmap_obj(norm(0.5 * (levels[:-1] + levels[1:]))))
+    if extend in ("min", "both"):
+        colors.insert(0, cmap_obj.get_under())
+    if extend in ("max", "both"):
+        colors.append(cmap_obj.get_over())
+    return mpl.colors.from_levels_and_colors(levels, colors, extend=extend)
+
+
+def _show_pct_panel(kwargs):
+    """Return whether to draw the percent-difference panel.
+
+    Parameters
+    ----------
+    kwargs : dict
+        the variable's settings from the variable defaults; ``pct_diff_panel``
+        is looked up in the plot type's section first, then at the top level
+
+    Returns
+    -------
+    bool
+        ``True`` for ``pct_diff_panel: true``; ``False`` otherwise, including
+        when ``pct_diff_panel`` is not set.
+
+    Warns
+    -----
+    UserWarning
+        When ``pct_diff_panel`` is neither true nor false.
+
+    Notes
+    -----
+    The panel is off by default: a percent change is only meaningful for a
+    field that does not change sign (precipitation, humidity, cloud amount,
+    cloud forcing, aerosol).  For one that does (U, V, TAUX, TAUY, RESTOM) it
+    is unbounded wherever the baseline crosses zero, and for temperature or
+    pressure in absolute units it is ~0 everywhere.  ``true`` draws the panel
+    whatever the values: a large percent change of a one-signed field is a
+    real difference (a model's double ITCZ against GPCP), and the colour scale
+    saturates.
+    """
+    section = kwargs.get(kwargs["plot_type"], {}) if "plot_type" in kwargs else {}
+    if isinstance(section, dict) and "pct_diff_panel" in section:
+        setting = section["pct_diff_panel"]
+    else:
+        setting = kwargs.get("pct_diff_panel", False)
+    if setting is True:
+        return True
+    if setting not in (None, False):
+        warnings.warn(
+            f"\tWARNING: pct_diff_panel must be true or false, not {setting!r};"
+            " leaving the percent difference panel out."
+        )
+    return False
+
+
+def polar_domain(hemisphere, domain=None):
+    """The region a polar map covers, ``[west, east, south, north]``.
+
+    Parameters
+    ----------
+    hemisphere : str
+        "NH", "SH", "Arctic" or "Antarctic"
+    domain : list, optional
+        returned as is when given
+
+    Returns
+    -------
+    list
+        45-90N for "NH", 50-90N for "Arctic", 45-90S otherwise
+    """
+    if domain is not None:
+        return domain
+    if hemisphere.upper() == "NH":
+        return [-180, 180, 45, 90]
+    if hemisphere.upper() == "ARCTIC":
+        return [-180, 180, 50, 90]
+    return [-180, 180, -90, -45]
+
+
+def _header_stats(panel_stats, idx):
+    """The (mean, max, min, native) given for a panel, or None.
+
+    Parameters
+    ----------
+    panel_stats : dict or None
+        as from :meth:`AdfData.header_stats`: the test (0) and reference (1)
+        panels' numbers over the cells where both have data, from the native
+        grid for a native case
+    idx : int
+        the panel
+
+    Returns
+    -------
+    tuple or None
+        ``(mean, max, min, native)``, or None to compute them from the field
+    """
+    if not panel_stats or idx not in panel_stats:
+        return None
+    return panel_stats[idx]
+
+
+def _stats_text(mean, vmax, vmin, native=False):
+    """Mean/Max/Min lines for a panel header, noting native-grid numbers."""
+    text = f"Mean: {mean:5.2f}\nMax: {vmax:5.2f}\nMin: {vmin:5.2f}"
+    return text + "\n(native grid)" if native else text
+
+
 # pylint: disable-next=too-many-arguments,too-many-positional-arguments,too-many-locals
+def _pct_of_region_means(test, base, domain, unstructured=False):
+    """Percent change of the regional area means of `test` and `base`.
+
+    Over the cells where both have data, with the weights of
+    `utils.domain_stats`; the headline number of a polar percent panel.
+    """
+    both = np.isfinite(test) & np.isfinite(base)
+    if isinstance(test, ux.UxDataArray):
+        test_both = ux.UxDataArray(test.where(both), uxgrid=test.uxgrid)
+        base_both = ux.UxDataArray(base.where(both), uxgrid=base.uxgrid)
+    else:
+        test_both, base_both = test.where(both), base.where(both)
+    mean_t = utils.domain_stats(test_both, domain, unstructured)[0]
+    mean_b = utils.domain_stats(base_both, domain, unstructured)[0]
+    if not np.isfinite(mean_b) or mean_b == 0:
+        return np.nan
+    return 100.0 * (mean_t - mean_b) / abs(mean_b)
+
+
 def make_polar_plot(
     adfobj,
     wks,
@@ -230,7 +391,8 @@ def make_polar_plot(
         dif = difference
 
     if pctchange is None:
-        pct = (d2 - d1) / np.abs(d1) * 100.0
+        # d1 is the test case and d2 the baseline:
+        pct = utils.pct_change(d1, d2)
     else:
         pct = pctchange
 
@@ -255,13 +417,7 @@ def make_polar_plot(
             f"Arctic or Antarctic; hemisphere set as {hemisphere}"
         )
 
-    if domain is None:
-        if hemisphere.upper() == "NH":
-            domain = [-180, 180, 45, 90]
-        elif hemisphere.upper() == "ARCTIC":
-            domain = [-180, 180, 50, 90]
-        else:
-            domain = [-180, 180, -90, -45]
+    domain = polar_domain(hemisphere, domain)
 
     if not unstructured:
         # statistics for annotation (these are scalars):
@@ -273,6 +429,7 @@ def make_polar_plot(
         pct_region_mean, pct_region_max, pct_region_min = utils.domain_stats(
             pct, domain
         )
+        pct_region_mean = _pct_of_region_means(d1, d2, domain)
 
         # downsize to the specified region; makes plotting/rendering/saving much faster
         d1 = d1.sel(lat=slice(domain[2], domain[3]))
@@ -315,6 +472,7 @@ def make_polar_plot(
         pct_region_mean, pct_region_max, pct_region_min = utils.domain_stats(
             pct, domain, unstructured
         )
+        pct_region_mean = _pct_of_region_means(d1, d2, domain, unstructured)
 
     # -- deal with optional plotting arguments that might provide variable-dependent choices
     kwargs["adfobj"] = adfobj
@@ -332,13 +490,23 @@ def make_polar_plot(
     fig = plt.figure(figsize=(10, 10), dpi=300)
     gs = mpl.gridspec.GridSpec(2, 4, wspace=0.9)
 
+    # Whether the percent panel is drawn: only if pct_diff_panel turns it on:
+    show_pct = _show_pct_panel(kwargs)
+
+    # Test and baseline on the top row; below them the percent and difference
+    # panels side by side, or the difference panel alone, centred:
     ax1 = plt.subplot(gs[0, :2], projection=proj)
     ax2 = plt.subplot(gs[0, 2:], projection=proj)
-    ax3 = plt.subplot(gs[1, :2], projection=proj)
-    ax4 = plt.subplot(gs[1, 2:], projection=proj)
+    if show_pct:
+        ax3 = plt.subplot(gs[1, :2], projection=proj)
+        ax4 = plt.subplot(gs[1, 2:], projection=proj)
+    else:
+        # No percent panel: its slot is None, so the field indices stay the same
+        ax3 = None
+        ax4 = plt.subplot(gs[1, 1:3], projection=proj)
     axs = [ax1, ax2, ax3, ax4]
 
-    for a in axs:
+    for a in (a for a in axs if a is not None):
         # __Follow the cartopy gallery example to make circular__:
         # Compute a circle in axes coordinates, which we can use as a boundary
         # for the map. We can pan/zoom as much as we like - the boundary will be
@@ -368,6 +536,16 @@ def make_polar_plot(
     means.extend([d1_region_mean, d2_region_mean, pct_region_mean, dif_region_mean])
     mins.extend([d1_region_min, d2_region_min, pct_region_min, dif_region_min])
     maxs.extend([d1_region_max, d2_region_max, pct_region_max, dif_region_max])
+    # Given numbers (kwargs "panel_stats", see AdfData.header_stats) replace
+    # the test and reference panels', and the % panel's Mean follows them:
+    natives = [False] * 4
+    panel_stats = kwargs.get("panel_stats")
+    for idx in (0, 1):
+        given = _header_stats(panel_stats, idx)
+        if given is not None:
+            means[idx], maxs[idx], mins[idx], natives[idx] = given
+    if _header_stats(panel_stats, 0) and _header_stats(panel_stats, 1):
+        means[2] = 100.0 * (means[0] - means[1]) / abs(means[1]) if means[1] else np.nan
 
     pctdiff_idx = 2
     diff_idx = 3
@@ -375,6 +553,9 @@ def make_polar_plot(
 
     # Loop over data arrays to make plots
     for i, a in enumerate(wrap_fields):
+        if axs[i] is None:  # the percent panel, left out
+            imgs.append(None)
+            continue
         if i == diff_idx:
             levels = cp_info["levels_diff"]
             cmap = cp_info["cmap_diff"]
@@ -395,20 +576,28 @@ def make_polar_plot(
         if unstructured:
             # Native grid: draw a raster of the cells (extent is already set)
             raster = raster_with_mapping(a, axs[i])
-            img = axs[i].imshow(
-                raster,
-                cmap=cmap,
-                origin="lower",
-                extent=axs[i].get_xlim() + axs[i].get_ylim(),
-            )
             if len(contour_levs) < 2:
                 # e.g. a field that is zero everywhere in the region (crop
                 # variables near the poles): no levels to scale the colors by
+                img = axs[i].imshow(
+                    raster,
+                    cmap=cmap,
+                    origin="lower",
+                    extent=axs[i].get_xlim() + axs[i].get_ylim(),
+                )
                 axs[i].text(
                     0.4, 0.4, EMPTY_MESSAGE, transform=axs[i].transAxes, bbox=props
                 )
             else:
-                img.set_clim(vmin=contour_levs[0], vmax=contour_levs[-1])
+                # The same colors per level as the lat/lon (contourf) panels:
+                rcmap, rnorm = _raster_colors(cmap, norm, contour_levs, extend)
+                img = axs[i].imshow(
+                    raster,
+                    cmap=rcmap,
+                    norm=rnorm,
+                    origin="lower",
+                    extent=axs[i].get_xlim() + axs[i].get_ylim(),
+                )
             # End if
             imgs.append(img)
         elif len(contour_levs) < 2:
@@ -429,10 +618,7 @@ def make_polar_plot(
             )
 
         # Set stats for title
-        stat_mean = f"Mean: {means[i]:5.2f}"
-        stat_max = f"Max: {maxs[i]:5.2f}"
-        stat_min = f"Min: {mins[i]:5.2f}"
-        stats = f"{stat_mean}\n{stat_max}\n{stat_min}"
+        stats = _stats_text(means[i], maxs[i], mins[i], natives[i])
         axs[i].text(-0.05, 0.0, stats, transform=axs[i].transAxes, fontsize=CBAR_SIZE)
 
     # End for
@@ -474,7 +660,10 @@ def make_polar_plot(
         )
         axs[1].set_title(base_title, loc="left", fontsize=8)
 
-    axs[2].set_title("Test % Diff Baseline", loc="left", fontsize=8, fontweight="bold")
+    if show_pct:
+        axs[2].set_title(
+            "Test % Diff Baseline", loc="left", fontsize=8, fontweight="bold"
+        )
     axs[3].set_title(r"$\mathbf{Test} - \mathbf{Baseline}$", loc="left", fontsize=8)
 
     # __COLORBARS__
@@ -491,16 +680,6 @@ def make_polar_plot(
     cbar.ax.set_title(units, fontsize=CBAR_SIZE, pad=CBAR_LABELPAD, loc="left")
     cbar.ax.tick_params(labelsize=CBAR_SIZE)
 
-    cb_pct_ax = inset_axes(
-        axs[2],
-        width="5%",
-        height="90%",  # height : 90%
-        loc="lower left",
-        bbox_to_anchor=(1.05, 0.05, 1, 1),
-        bbox_transform=ax3.transAxes,
-        borderpad=0,
-    )
-
     cb_diff_ax = inset_axes(
         axs[3],
         width="5%",
@@ -511,17 +690,31 @@ def make_polar_plot(
         borderpad=0,
     )
 
-    pctdiff_cbar = fig.colorbar(imgs[2], cax=cb_pct_ax, **cp_info["pct_colorbar_opt"])
-    pctdiff_cbar.ax.set_title(
-        pct_units, fontsize=CBAR_SIZE, pad=CBAR_LABELPAD, loc="left"
-    )
-    pctdiff_cbar.ax.tick_params(labelsize=CBAR_SIZE)
+    if show_pct:
+        cb_pct_ax = inset_axes(
+            axs[2],
+            width="5%",
+            height="90%",  # height : 90%
+            loc="lower left",
+            bbox_to_anchor=(1.05, 0.05, 1, 1),
+            bbox_transform=ax3.transAxes,
+            borderpad=0,
+        )
+        pctdiff_cbar = fig.colorbar(
+            imgs[2], cax=cb_pct_ax, **cp_info["pct_colorbar_opt"]
+        )
+        pctdiff_cbar.ax.set_title(
+            pct_units, fontsize=CBAR_SIZE, pad=CBAR_LABELPAD, loc="left"
+        )
+        pctdiff_cbar.ax.tick_params(labelsize=CBAR_SIZE)
 
     diff_cbar = fig.colorbar(imgs[3], cax=cb_diff_ax, **cp_info["diff_colorbar_opt"])
     diff_cbar.ax.set_title(
         diff_units, fontsize=CBAR_SIZE, pad=CBAR_LABELPAD, loc="left"
     )
     diff_cbar.ax.tick_params(labelsize=CBAR_SIZE)
+
+    # Say why a percent panel that was asked for is not there:
 
     # Save files
     fig.savefig(wks, bbox_inches="tight", dpi=300)
@@ -742,10 +935,15 @@ def plot_map_and_save(
     # controlling DPI improves raster plots for unstructured data, but it does slow things down
     fig = plt.figure(figsize=(14, 8), dpi=300)
 
+    # Whether the percent panel is drawn: only if pct_diff_panel turns it on.
+    # Never for vectors.
+    show_pct = not vector and _show_pct_panel(kwargs)
+
     # LAYOUT WITH GRIDSPEC
-    # 2x2 grid of equal-size maps (each spanning 2 of 4 columns, so a vector
-    # plot's single difference panel can be centred); equal sizes let
-    # unstructured plots share one pixel mapping
+    # Test and baseline on the top row; below them the percent and difference
+    # panels side by side, or the difference panel alone, centred.  Each map
+    # spans 2 of 4 columns, so all are the same size and unstructured plots
+    # share one pixel mapping.
     gs = mpl.gridspec.GridSpec(2, 4, wspace=0.7, hspace=0.2)
     proj = ccrs.PlateCarree(central_longitude=central_longitude)
     ax1 = plt.subplot(gs[0, :2], projection=proj, **cp_info["subplots_opt"])
@@ -754,10 +952,14 @@ def plot_map_and_save(
     if vector:
         ax3 = plt.subplot(gs[1, 1:3], projection=proj, **cp_info["subplots_opt"])
         ax = [ax1, ax2, ax3]
-    else:
+    elif show_pct:
         ax3 = plt.subplot(gs[1, :2], projection=proj, **cp_info["subplots_opt"])
         ax4 = plt.subplot(gs[1, 2:], projection=proj, **cp_info["subplots_opt"])
         ax = [ax1, ax2, ax3, ax4]
+    else:
+        # No percent panel: its slot is None, so the field indices stay the same
+        ax4 = plt.subplot(gs[1, 1:3], projection=proj, **cp_info["subplots_opt"])
+        ax = [ax1, ax2, None, ax4]
 
     img = []  # contour plots
 
@@ -781,11 +983,16 @@ def plot_map_and_save(
         pctdiff_idx = None
         diff_idx = 2
     else:
-        pctdiff_idx = 2
+        pctdiff_idx = 2 if show_pct else None
         diff_idx = 3
 
     levels = cmap = norm = extend = None
-    for i, a in enumerate(wrap_fields):
+    # Only the fields that have a panel: a lat/lon vector plot also carries the
+    # percent field, which it does not draw.
+    for i, a in enumerate(wrap_fields[: len(ax)]):
+        if ax[i] is None:  # the percent panel, left out
+            img.append(None)
+            continue
         if i == diff_idx:
             levels = cp_info["levels_diff"]
             cmap = cp_info["cmap_diff"]
@@ -825,19 +1032,27 @@ def plot_map_and_save(
             fld_ux = ux.UxDataArray(a, uxgrid=mdlfld.uxgrid)
             ax[i].set_global()
             raster = raster_with_mapping(fld_ux, ax[i])
-            raster_img = ax[i].imshow(
-                raster,
-                cmap=cmap,
-                origin="lower",
-                extent=ax[i].get_xlim() + ax[i].get_ylim(),
-            )
             if len(contour_levs) < 2:
                 # e.g. a field that is zero everywhere: no levels to scale by
+                raster_img = ax[i].imshow(
+                    raster,
+                    cmap=cmap,
+                    origin="lower",
+                    extent=ax[i].get_xlim() + ax[i].get_ylim(),
+                )
                 ax[i].text(
                     0.4, 0.4, EMPTY_MESSAGE, transform=ax[i].transAxes, bbox=props
                 )
             else:
-                raster_img.set_clim(vmin=contour_levs[0], vmax=contour_levs[-1])
+                # The same colors per level as the lat/lon (contourf) panels:
+                rcmap, rnorm = _raster_colors(cmap, norm, contour_levs, extend)
+                raster_img = ax[i].imshow(
+                    raster,
+                    cmap=rcmap,
+                    norm=rnorm,
+                    origin="lower",
+                    extent=ax[i].get_xlim() + ax[i].get_ylim(),
+                )
             # End if
             img.append(raster_img)
             if vector:
@@ -973,15 +1188,33 @@ def plot_map_and_save(
 
     # Set stats: area-weighted (cos(lat)) mean, as for the other ADF plots.
     # Vector plots give the stats of the vector magnitudes:
+    # The percent panel's Mean is the percent change of the area means, which
+    # cells with a tiny baseline cannot swamp (see utils.pct_change_of_means):
+    # Given numbers (kwargs "panel_stats", see AdfData.header_stats) replace
+    # the test and reference panels': over the cells where both have data, and
+    # from the native grid for a native case drawn on lat/lon.
+    panel_stats = None if vector else kwargs.get("panel_stats")
     for i, fld in stat_fields.items():
-        ax[i].set_title(
-            f"Mean: {utils.spatial_average(fld, weights=wgt).item():5.2f}\n"
-            f"Max: {fld.max().item():5.2f}\nMin: {fld.min().item():5.2f}",
-            loc="right",
-            fontsize=ti_font_size,
-        )
+        if ax[i] is None:
+            continue
+        given = _header_stats(panel_stats, i)
+        if given is not None:
+            text = _stats_text(*given)
+        else:
+            if i == 2 and not vector:
+                if _header_stats(panel_stats, 0) and _header_stats(panel_stats, 1):
+                    m_test, m_ref = panel_stats[0][0], panel_stats[1][0]
+                    mean = 100.0 * (m_test - m_ref) / abs(m_ref) if m_ref else np.nan
+                else:
+                    mean = utils.pct_change_of_means(
+                        stat_fields[0], stat_fields[1], weights=wgt
+                    )
+            else:
+                mean = utils.spatial_average(fld, weights=wgt).item()
+            text = _stats_text(mean, fld.max().item(), fld.min().item())
+        ax[i].set_title(text, loc="right", fontsize=ti_font_size)
 
-    if not vector:
+    if show_pct:
         ax[pctdiff_idx].set_title(
             "Test % Diff Baseline", loc="left", fontsize=ti_font_size, fontweight="bold"
         )
@@ -991,6 +1224,8 @@ def plot_map_and_save(
     )
 
     for a in ax:
+        if a is None:
+            continue
         a.tick_params(axis="both", labelsize=8)
         a.spines["geo"].set_linewidth(1.5)  # cartopy's recommended method
         a.coastlines()
@@ -1017,7 +1252,7 @@ def plot_map_and_save(
     cbar.ax.set_title(units, fontsize=CBAR_SIZE, pad=CBAR_LABELPAD, loc="left")
     cbar.ax.tick_params(labelsize=CBAR_SIZE)
 
-    if not vector:
+    if show_pct:
         cb_pct_ax = inset_axes(
             ax[pctdiff_idx],
             width="5%",
@@ -1051,6 +1286,8 @@ def plot_map_and_save(
         diff_units, fontsize=CBAR_SIZE, pad=CBAR_LABELPAD, loc="left"
     )
     diff_cbar.ax.tick_params(labelsize=CBAR_SIZE)
+
+    # Say why a percent panel that was asked for is not there:
 
     # Write final figure to file
     fig.savefig(wks, bbox_inches="tight", dpi=300)
@@ -1369,10 +1606,8 @@ def plot_zonal_mean_and_save(
     bzm = utils.zonal_mean_xr(bdata)
     diff = azm - bzm
 
-    # calculate the percent change
-    pct = (azm - bzm) / np.abs(bzm) * 100.0
-    # Mask NaN's and Inf's (e.g. division by zero), so they are not plotted:
-    pct = pct.where(np.isfinite(pct))
+    # percent change, blank where the baseline is ~zero (see utils.pct_change):
+    pct = utils.pct_change(azm, bzm)
 
     # generate dictionary of contour plot settings:
     cp_info = plot_utils.prep_contour_plot(azm, bzm, diff, pct, **kwargs)
@@ -1417,9 +1652,11 @@ def plot_zonal_mean_and_save(
         )
     if has_lev:
         # Generate zonal plot:
+        # Whether the percent panel is drawn: only if pct_diff_panel turns it on:
+        show_pct = _show_pct_panel(kwargs)
         fig, ax = plt.subplots(
-            figsize=(8, 10),
-            nrows=4,
+            figsize=(8, 10 if show_pct else 7.5),
+            nrows=4 if show_pct else 3,
             constrained_layout=True,
             sharey=True,
             **cp_info["subplots_opt"],
@@ -1528,48 +1765,55 @@ def plot_zonal_mean_and_save(
             )
             diff_cbar.ax.tick_params(labelsize=CBAR_SIZE)
 
-        if len(levs_pct_diff) < 2:
-            img3, ax[3] = zonal_plot(alat, pct, ax=ax[3])
-            ax[3].text(0.4, 0.4, EMPTY_MESSAGE, transform=ax[3].transAxes, bbox=props)
-        else:
-            img3, ax[3] = zonal_plot(
-                alat,
-                pct,
-                ax=ax[3],
-                norm=norm_pctdiff,
-                cmap=cmap_pctdiff,
-                levels=levels_pctdiff,
-                extend=extend_pctdiff,
-                **cp_info["contourf_opt"],
-            )
-            pctdiffcb_mean_ax = inset_axes(
-                ax[3],
-                width="2%",
-                height="100%",
-                loc="lower left",
-                bbox_to_anchor=(1.02, 0, 1, 1),
-                bbox_transform=ax[3].transAxes,
-                borderpad=0,
-            )
-            pctdiff_cbar = fig.colorbar(
-                img3,
-                cax=pctdiffcb_mean_ax,
-                location="right",
-                **cp_info["pct_colorbar_opt"],
-            )
-            pctdiff_cbar.ax.set_title(
-                pct_units, fontsize=CBAR_SIZE, pad=cbar_labelpad_zonal, loc="left"
-            )
-            pctdiff_cbar.ax.tick_params(labelsize=CBAR_SIZE)
+        if show_pct:
+            if len(levs_pct_diff) < 2:
+                img3, ax[3] = zonal_plot(alat, pct, ax=ax[3])
+                ax[3].text(
+                    0.4, 0.4, EMPTY_MESSAGE, transform=ax[3].transAxes, bbox=props
+                )
+            else:
+                img3, ax[3] = zonal_plot(
+                    alat,
+                    pct,
+                    ax=ax[3],
+                    norm=norm_pctdiff,
+                    cmap=cmap_pctdiff,
+                    levels=levels_pctdiff,
+                    extend=extend_pctdiff,
+                    **cp_info["contourf_opt"],
+                )
+                pctdiffcb_mean_ax = inset_axes(
+                    ax[3],
+                    width="2%",
+                    height="100%",
+                    loc="lower left",
+                    bbox_to_anchor=(1.02, 0, 1, 1),
+                    bbox_transform=ax[3].transAxes,
+                    borderpad=0,
+                )
+                pctdiff_cbar = fig.colorbar(
+                    img3,
+                    cax=pctdiffcb_mean_ax,
+                    location="right",
+                    **cp_info["pct_colorbar_opt"],
+                )
+                pctdiff_cbar.ax.set_title(
+                    pct_units, fontsize=CBAR_SIZE, pad=cbar_labelpad_zonal, loc="left"
+                )
+                pctdiff_cbar.ax.tick_params(labelsize=CBAR_SIZE)
 
         ax[0].set_title(case_title, loc="left", fontsize=ti_font_size)
         ax[1].set_title(base_title, loc="left", fontsize=ti_font_size)
         ax[2].set_title(
             r"$\mathbf{Test} - \mathbf{Baseline}$", loc="left", fontsize=ti_font_size
         )
-        ax[3].set_title(
-            "Test % Diff Baseline", loc="left", fontsize=ti_font_size, fontweight="bold"
-        )
+        if show_pct:
+            ax[3].set_title(
+                "Test % Diff Baseline",
+                loc="left",
+                fontsize=ti_font_size,
+                fontweight="bold",
+            )
 
         # style the plot:
         # Set Main title for subplots:
@@ -1592,6 +1836,8 @@ def plot_zonal_mean_and_save(
                 a.set_yscale("log")
 
         fig.text(-0.03, 0.5, "PRESSURE [hPa]", va="center", rotation="vertical")
+
+        # Say why a percent panel that was asked for is not there:
     else:
         line = Line2D(
             [0], [0], label=r"$\mathbf{Test}:$" + case_nickname, color="#1f77b4"
@@ -1602,7 +1848,9 @@ def plot_zonal_mean_and_save(
         byears = f"years: {baseline_climo_yrs[0]}-{baseline_climo_yrs[-1]}"
         tyears = f"years: {case_climo_yrs[0]}-{case_climo_yrs[-1]}"
 
-        fig, ax = plt.subplots(nrows=3)
+        # Whether the percent panel is drawn: only if pct_diff_panel turns it on:
+        show_pct = _show_pct_panel(kwargs)
+        fig, ax = plt.subplots(nrows=3 if show_pct else 2)
         ax[0].set_title(f"{tyears}\n{byears}", loc="right", fontsize=6)
 
         # Set Main title for subplots:
@@ -1647,18 +1895,19 @@ def plot_zonal_mean_and_save(
         ax[1].set_title(r"$\mathbf{Test} - \mathbf{Baseline}$", loc="left", fontsize=6)
         ax[1].set_ylabel(units, fontsize=6)
 
-        line_kwargs["type"] = "pctdiff"
-        zonal_plot(
-            adata["lat"],
-            pct,
-            ax=ax[2],
-            norm=norm_pctdiff,
-            **line_kwargs,
-        )
-        ax[2].set_title(
-            "Test % Diff Baseline", loc="left", fontsize=6, fontweight="bold"
-        )
-        ax[2].set_ylabel(pct_units, fontsize=6)
+        if show_pct:
+            line_kwargs["type"] = "pctdiff"
+            zonal_plot(
+                adata["lat"],
+                pct,
+                ax=ax[2],
+                norm=norm_pctdiff,
+                **line_kwargs,
+            )
+            ax[2].set_title(
+                "Test % Diff Baseline", loc="left", fontsize=6, fontweight="bold"
+            )
+            ax[2].set_ylabel(pct_units, fontsize=6)
 
         ax[-1].set_xlabel("LATITUDE", fontsize=6)
 
@@ -1673,22 +1922,28 @@ def plot_zonal_mean_and_save(
 
         plt.subplots_adjust(wspace=0.01, hspace=0.5, right=0.85)
         if use_cmap:
-            # Create colorbar axes (same width for both)
-            cax1 = fig.add_axes(
-                [0.86, 0.4, 0.02, 0.1925]
-            )  # [left, bottom, width, height]
-            cax2 = fig.add_axes([0.86, 0.11, 0.02, 0.1925])
-            ax[1].set_facecolor("0.5")  # dark gray
-            ax[2].set_facecolor("0.5")
+            # Colorbar axes beside the panels they go with (same width for both):
+            def _cax(panel):
+                pos = panel.get_position()
+                return fig.add_axes([0.86, pos.y0, 0.02, pos.height])
 
+            ax[1].set_facecolor("0.5")  # dark gray
             diff_cbar = fig.colorbar(
-                ax[1].adf_linecollection, cax=cax1, **cp_info["diff_colorbar_opt"]
+                ax[1].adf_linecollection,
+                cax=_cax(ax[1]),
+                **cp_info["diff_colorbar_opt"],
             )
             diff_cbar.ax.tick_params(labelsize=6)
-            pctdiff_cbar = fig.colorbar(
-                ax[2].adf_linecollection, cax=cax2, **cp_info["pct_colorbar_opt"]
-            )
-            pctdiff_cbar.ax.tick_params(labelsize=6)
+            if show_pct:
+                ax[2].set_facecolor("0.5")
+                pctdiff_cbar = fig.colorbar(
+                    ax[2].adf_linecollection,
+                    cax=_cax(ax[2]),
+                    **cp_info["pct_colorbar_opt"],
+                )
+                pctdiff_cbar.ax.tick_params(labelsize=6)
+
+        # Say why a percent panel that was asked for is not there:
     # End if
 
     # Write the figure to provided workspace/file:
@@ -2012,10 +2267,8 @@ def plot_meridional_mean_and_save(
 
     diff = adata - bdata
 
-    # calculate the percent change
-    pct = (adata - bdata) / np.abs(bdata) * 100.0
-    # Mask NaN's and Inf's (e.g. division by zero), so they are not plotted:
-    pct = pct.where(np.isfinite(pct))
+    # percent change, blank where the baseline is ~zero (see utils.pct_change):
+    pct = utils.pct_change(adata, bdata)
 
     # generate dictionary of contour plot settings:
     cp_info = plot_utils.prep_contour_plot(adata, bdata, diff, pct, **kwargs)
@@ -2062,9 +2315,11 @@ def plot_meridional_mean_and_save(
     if has_lev:
 
         # Generate meridional plot:
+        # Whether the percent panel is drawn: only if pct_diff_panel turns it on:
+        show_pct = _show_pct_panel(kwargs)
         fig, ax = plt.subplots(
-            figsize=(8, 10),
-            nrows=4,
+            figsize=(8, 10 if show_pct else 7.5),
+            nrows=4 if show_pct else 3,
             constrained_layout=True,
             sharey=True,
             **cp_info["subplots_opt"],
@@ -2170,48 +2425,55 @@ def plot_meridional_mean_and_save(
             )
             diff_cbar.ax.tick_params(labelsize=CBAR_SIZE)
 
-        if len(levs_pct_diff) < 2:
-            img3, ax[3] = pltfunc(adata[xdim], pct, ax=ax[3])
-            ax[3].text(0.4, 0.4, EMPTY_MESSAGE, transform=ax[3].transAxes, bbox=props)
-        else:
-            img3, ax[3] = pltfunc(
-                adata[xdim],
-                pct,
-                ax=ax[3],
-                norm=norm_pctdiff,
-                cmap=cmap_pctdiff,
-                levels=levels_pctdiff,
-                extend=extend_pctdiff,
-                **cp_info["contourf_opt"],
-            )
-            pctdiffcb_mean_ax = inset_axes(
-                ax[3],
-                width="2%",
-                height="100%",
-                loc="lower left",
-                bbox_to_anchor=(1.02, 0, 1, 1),
-                bbox_transform=ax[3].transAxes,
-                borderpad=0,
-            )
-            pctdiff_cbar = fig.colorbar(
-                img3,
-                cax=pctdiffcb_mean_ax,
-                location="right",
-                **cp_info["pct_colorbar_opt"],
-            )
-            pctdiff_cbar.ax.set_title(
-                pct_units, fontsize=CBAR_SIZE, pad=cbar_labelpad_merd, loc="left"
-            )
-            pctdiff_cbar.ax.tick_params(labelsize=CBAR_SIZE)
+        if show_pct:
+            if len(levs_pct_diff) < 2:
+                img3, ax[3] = pltfunc(adata[xdim], pct, ax=ax[3])
+                ax[3].text(
+                    0.4, 0.4, EMPTY_MESSAGE, transform=ax[3].transAxes, bbox=props
+                )
+            else:
+                img3, ax[3] = pltfunc(
+                    adata[xdim],
+                    pct,
+                    ax=ax[3],
+                    norm=norm_pctdiff,
+                    cmap=cmap_pctdiff,
+                    levels=levels_pctdiff,
+                    extend=extend_pctdiff,
+                    **cp_info["contourf_opt"],
+                )
+                pctdiffcb_mean_ax = inset_axes(
+                    ax[3],
+                    width="2%",
+                    height="100%",
+                    loc="lower left",
+                    bbox_to_anchor=(1.02, 0, 1, 1),
+                    bbox_transform=ax[3].transAxes,
+                    borderpad=0,
+                )
+                pctdiff_cbar = fig.colorbar(
+                    img3,
+                    cax=pctdiffcb_mean_ax,
+                    location="right",
+                    **cp_info["pct_colorbar_opt"],
+                )
+                pctdiff_cbar.ax.set_title(
+                    pct_units, fontsize=CBAR_SIZE, pad=cbar_labelpad_merd, loc="left"
+                )
+                pctdiff_cbar.ax.tick_params(labelsize=CBAR_SIZE)
 
         ax[0].set_title(case_title, loc="left", fontsize=ti_font_size)
         ax[1].set_title(base_title, loc="left", fontsize=ti_font_size)
         ax[2].set_title(
             r"$\mathbf{Test} - \mathbf{Baseline}$", loc="left", fontsize=ti_font_size
         )
-        ax[3].set_title(
-            "Test % Diff Baseline", loc="left", fontsize=ti_font_size, fontweight="bold"
-        )
+        if show_pct:
+            ax[3].set_title(
+                "Test % Diff Baseline",
+                loc="left",
+                fontsize=ti_font_size,
+                fontweight="bold",
+            )
 
         # style the plot:
         # Set Main title for subplots:
@@ -2234,6 +2496,8 @@ def plot_meridional_mean_and_save(
                 a.set_yscale("log")
 
         fig.text(-0.03, 0.5, "PRESSURE [hPa]", va="center", rotation="vertical")
+
+        # Say why a percent panel that was asked for is not there:
     else:
         line = Line2D(
             [0], [0], label=r"$\mathbf{Test}:$" + case_nickname, color="#1f77b4"
@@ -2244,7 +2508,9 @@ def plot_meridional_mean_and_save(
         byears = f"years: {baseline_climo_yrs[0]}-{baseline_climo_yrs[-1]}"
         tyears = f"years: {case_climo_yrs[0]}-{case_climo_yrs[-1]}"
 
-        fig, ax = plt.subplots(nrows=3)
+        # Whether the percent panel is drawn: only if pct_diff_panel turns it on:
+        show_pct = _show_pct_panel(kwargs)
+        fig, ax = plt.subplots(nrows=3 if show_pct else 2)
         ax[0].set_title(f"{tyears}\n{byears}", loc="right", fontsize=6)
 
         # Set Main title for subplots:
@@ -2290,19 +2556,20 @@ def plot_meridional_mean_and_save(
         ax[1].set_title(r"$\mathbf{Test} - \mathbf{Baseline}$", loc="left", fontsize=6)
         ax[1].set_ylabel(units, fontsize=6)
 
-        line_kwargs["type"] = "pctdiff"
-        pltfunc(
-            adata[xdim],
-            pct,
-            ax=ax[2],
-            norm=norm_pctdiff,
-            **line_kwargs,
-        )
+        if show_pct:
+            line_kwargs["type"] = "pctdiff"
+            pltfunc(
+                adata[xdim],
+                pct,
+                ax=ax[2],
+                norm=norm_pctdiff,
+                **line_kwargs,
+            )
 
-        ax[2].set_title(
-            "Test % Diff Baseline", loc="left", fontsize=6, fontweight="bold"
-        )
-        ax[2].set_ylabel(pct_units, fontsize=6)
+            ax[2].set_title(
+                "Test % Diff Baseline", loc="left", fontsize=6, fontweight="bold"
+            )
+            ax[2].set_ylabel(pct_units, fontsize=6)
 
         ax[-1].set_xlabel("LONGITUDE", fontsize=6)
 
@@ -2318,22 +2585,28 @@ def plot_meridional_mean_and_save(
         plt.subplots_adjust(wspace=0.01, hspace=0.5, right=0.85)
 
         if use_cmap:
-            # Create colorbar axes (same width for both)
-            cax1 = fig.add_axes(
-                [0.86, 0.4, 0.02, 0.1925]
-            )  # [left, bottom, width, height]
-            cax2 = fig.add_axes([0.86, 0.11, 0.02, 0.1925])
-            ax[1].set_facecolor("0.5")  # dark gray
-            ax[2].set_facecolor("0.5")
+            # Colorbar axes beside the panels they go with (same width for both):
+            def _cax(panel):
+                pos = panel.get_position()
+                return fig.add_axes([0.86, pos.y0, 0.02, pos.height])
 
+            ax[1].set_facecolor("0.5")  # dark gray
             diff_cbar = fig.colorbar(
-                ax[1].adf_linecollection, cax=cax1, **cp_info["diff_colorbar_opt"]
+                ax[1].adf_linecollection,
+                cax=_cax(ax[1]),
+                **cp_info["diff_colorbar_opt"],
             )
             diff_cbar.ax.tick_params(labelsize=6)
-            pctdiff_cbar = fig.colorbar(
-                ax[2].adf_linecollection, cax=cax2, **cp_info["pct_colorbar_opt"]
-            )
-            pctdiff_cbar.ax.tick_params(labelsize=6)
+            if show_pct:
+                ax[2].set_facecolor("0.5")
+                pctdiff_cbar = fig.colorbar(
+                    ax[2].adf_linecollection,
+                    cax=_cax(ax[2]),
+                    **cp_info["pct_colorbar_opt"],
+                )
+                pctdiff_cbar.ax.tick_params(labelsize=6)
+
+        # Say why a percent panel that was asked for is not there:
     # End if
 
     # Write the figure to provided workspace/file:
@@ -2451,9 +2724,8 @@ def square_contour_difference(fld1, fld2, **kwargs):
 
     diff = fld1 - fld2
 
-    pct = (fld1 - fld2) / np.abs(fld2) * 100.0
-    # Mask NaN's and Inf's (e.g. division by zero), so they are not plotted:
-    pct = pct.where(np.isfinite(pct))
+    # percent change, blank where the baseline is ~zero (see utils.pct_change):
+    pct = utils.pct_change(fld1, fld2)
 
     ## USE A DIVERGING COLORMAP CENTERED AT ZERO
     ## Special case is when min > 0 or max < 0

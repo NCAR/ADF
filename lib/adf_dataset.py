@@ -4,6 +4,7 @@ import warnings  # use to warn user about missing files
 from itertools import chain
 from pathlib import Path
 
+import numpy as np
 import xarray as xr
 import uxarray as ux
 
@@ -65,6 +66,10 @@ class AdfData:  # pylint: disable=too-many-public-methods
 
     def __init__(self, adfobj):
         self.adf = adfobj  # provides quick access to the AdfDiag object
+        # timeseries_dir's per-variable choice of native or gridded files:
+        self._gridded_ts_choice = {}
+        # native_header_field's monthly native fields, by (case, var, lev):
+        self._native_fields = {}
         # paths
         self.model_rgrid_loc = adfobj.get_basic_info("cam_regrid_loc", required=True)
 
@@ -111,6 +116,16 @@ class AdfData:  # pylint: disable=too-many-public-methods
                 f = self.get_reference_climo_file(v)
                 if f:
                     self.ref_var_loc[v] = f
+
+    def _ref_source(self, field):
+        """Name of the reference data source for `field`.
+
+        The observation set for that variable when comparing against
+        observations, otherwise the baseline case.  It is what decides which
+        converters :meth:`get_value_converters` hands back, so the reference
+        loaders work it out here rather than asking every caller for it.
+        """
+        return self.ref_labels.get(field, self.ref_case_label)
 
     def set_ref_var_loc(self):
         """Set reference climo file locations"""
@@ -241,13 +256,21 @@ class AdfData:  # pylint: disable=too-many-public-methods
         # End if
         return chosen
 
-    def timeseries_dir(self, case, ts_loc):
-        """The directory to read `case`'s time series from.
+    def timeseries_dir(
+        self, case, ts_loc, var, baseline=False, skip_gridded_copy=False
+    ):
+        """The directory to read `case`'s time series of `var` from.
 
         When native-grid data is plotted on lat/lon (not 'unstructured_plotting'),
-        the ADF grids the time series it makes into a "gridded" sub-directory,
-        and that is what the diagnostics should read.  Pre-made time series have
-        no such copy, so they are read as they are.
+        the ADF grids the time series it makes into a "gridded" sub-directory.
+        Those copies are read only when they are up to date for `var`: every
+        native file needed for the case's time series years has a copy that is
+        not older than it and was made with the settings this run would use
+        (see :meth:`AdfDiag.gridding_settings`).  Otherwise -- no copy for this
+        variable or these years, a stale copy, or other gridding settings --
+        the native files are read, and the climatology is gridded later in the
+        regridding step.  Nothing is written here: with pre-made time series,
+        `ts_loc` may be someone else's folder.
 
         Parameters
         ----------
@@ -255,20 +278,303 @@ class AdfData:  # pylint: disable=too-many-public-methods
             A test case, or the baseline's name.
         ts_loc : str or pathlib.Path
             The case's 'cam_ts_loc'.
+        var : str
+            The variable to be read.
+        baseline : bool, optional
+            Whether `case` is the baseline.
+        skip_gridded_copy : bool, optional
+            Read the native time series even when an up-to-date gridded copy
+            exists: for statistics (tables, global means), which are taken on
+            the model's own grid with its cell areas.
 
         Returns
         -------
         pathlib.Path
+            `ts_loc` or its "gridded" sub-directory.
         """
         ts_loc = Path(ts_loc)
         gridded = ts_loc / "gridded"
         if (
-            self.adf.native_grid.get(case, False)
-            and not self.adf.unstructured_plotting
-            and gridded.is_dir()
+            not self.adf.native_grid.get(case, False)
+            or self.adf.unstructured_plotting
+            or not gridded.is_dir()
         ):
-            return gridded
-        return ts_loc
+            return ts_loc
+        # End if
+        if skip_gridded_copy:
+            return ts_loc
+        # End if
+
+        # One decision (and at most one message) per case and variable:
+        key = (case, str(ts_loc), var, baseline)
+        cache = self._gridded_ts_choice
+        if key in cache:
+            return cache[key]
+        # End if
+
+        ts_yrs = self.adf.ts_yrs
+        if baseline:
+            case_idx = None
+            syr, eyr = ts_yrs["syear_baseline"], ts_yrs["eyear_baseline"]
+        else:
+            case_idx = self._case_index(case)
+            syr, eyr = ts_yrs["syears"][case_idx], ts_yrs["eyears"][case_idx]
+        # End if
+        native_files = utils.select_ts_files(
+            sorted(ts_loc.glob(f"{case}.*.{var}.*nc")), syr, eyr
+        )
+        signature = utils.gridding_signature(
+            *self.adf.gridding_settings(case_idx, var, baseline=baseline)
+        )
+        problem = "it has no native time series files here"
+        for native_file in native_files:
+            problem = utils.gridded_copy_problem(
+                native_file, utils.gridded_ts_name(native_file), signature
+            )
+            if problem:
+                problem = f"{native_file.name}: {problem}"
+                break
+            # End if
+        # End for
+
+        if problem is None:
+            cache[key] = gridded
+        else:
+            cache[key] = ts_loc
+            if native_files:
+                msg = f"\t    INFO: '{var}' of '{case}' is read from its native time"
+                msg += f" series, not the 'gridded' copy ({problem})."
+                print(msg)
+                self.adf.debug_log(msg)
+            # End if
+        # End if
+        return cache[key]
+
+    def _native_monthly(self, case, var, lev=None, baseline=False):
+        """A native case's monthly climatology of `var` on its own grid, or None.
+
+        Parameters
+        ----------
+        case : str
+            A test case, or the baseline's name (with `baseline`).
+        var : str
+            The variable, converted with the variable defaults.
+        lev : float, optional
+            A pressure level (hPa) to interpolate a 3-D field onto, with the
+            model's pressure field when its climo is there (as the regridding
+            step does), else PS and the hybrid coefficients.
+        baseline : bool, optional
+            Whether `case` is the baseline.
+
+        Returns
+        -------
+        dict or None
+            ``field`` (time, cells), ``weights`` (normalized cell areas, times
+            the land fraction for land), ``lat`` and ``lon`` of the cells; None
+            when the climo is not on a native grid or `lev` cannot be reached.
+        """
+        if baseline:
+            fils = self.get_reference_climo_file(var)
+            dset = self.load_reference_climo_dataset(var) if fils else None
+        else:
+            fils = self.get_climo_file(case, var)
+            dset = self.load_climo_dataset(case, var) if fils else None
+        # End if
+        if dset is None or var not in dset:
+            return None
+        # End if
+        field = dset[var]
+        if not any(dim in field.dims for dim in utils.NATIVE_DIMS):
+            return None  # e.g. pre-made climo that is already on lat/lon
+        # End if
+        if lev is not None:
+            if "lev" not in field.dims:
+                return None
+            # End if
+            field = self._native_on_level(
+                case, var, dset, field, lev=lev, baseline=baseline
+            )
+            if field is None:
+                return None
+            # End if
+        # End if
+        first = dset.isel(time=0) if "time" in dset.dims else dset
+        return {
+            "field": field,
+            "weights": np.asarray(
+                utils.cell_weights(dset, self.adf.model_component), dtype=float
+            ),
+            "lat": np.asarray(first["lat"], dtype=float),
+            "lon": np.asarray(first["lon"], dtype=float),
+        }
+
+    def _native_on_level(self, case, var, dset, field, *, lev, baseline):
+        """`field` (native, on model levels) interpolated onto `lev` hPa, or None."""
+        levels_pa = np.array([float(lev) * 100.0])
+        names = self.adf.get_basic_info("pressure_field_names")
+        pres_name = utils.find_pressure_field(dset, "lev", names)
+        pres = dset[pres_name] if pres_name else None
+        if pres is None:
+            name = utils.pressure_field_name("lev", names)
+            if name and name != var:
+                if baseline:
+                    pfils = self.get_reference_climo_file(name)
+                    pres_ds = self.load_dataset(pfils) if pfils else None
+                else:
+                    pfils = self.get_climo_file(case, name)
+                    pres_ds = (
+                        self.load_climo_dataset(case, name, apply_scaling=False)
+                        if pfils
+                        else None
+                    )
+                # End if
+                if pres_ds is not None and name in pres_ds:
+                    pres = pres_ds[name]
+                # End if
+            # End if
+        # End if
+        if pres is not None:
+            # The model's own pressure, as in the regridding step; masked where
+            # the level is below ground or above the model top:
+            pres = pres.broadcast_like(field).transpose(*field.dims)
+            out = utils.pmid_to_plev(
+                field, pres, new_levels=levels_pa, convert_to_mb=True
+            )
+            in_range = (float(lev) * 100.0 >= pres.min(dim="lev")) & (
+                float(lev) * 100.0 <= pres.max(dim="lev")
+            )
+            return out.sel(lev=float(lev)).where(in_range)
+        # End if
+        if not all(name in dset for name in ("PS", "hyam", "hybm")):
+            return None
+        # End if
+        first = dset.isel(time=0) if "time" in dset["hyam"].dims else dset
+        p0 = float(dset["P0"]) if "P0" in dset else 100000.0
+        out = utils.lev_to_plev(
+            field,
+            dset["PS"],
+            first["hyam"],
+            first["hybm"],
+            P0=p0,
+            new_levels=levels_pa,
+            convert_to_mb=True,
+        )
+        return out.sel(lev=float(lev))
+
+    def native_header_field(self, case, var, season, lev=None, baseline=False):
+        """A native case's seasonal mean of `var` on its own grid, for a map header.
+
+        For plots made on a lat/lon grid from a native case (not
+        'unstructured_plotting', which plots the native data itself), so that
+        the header's numbers are the model's own, weighted by its cell areas,
+        rather than those of the interpolated field drawn.
+
+        Parameters
+        ----------
+        case : str
+            A test case, or the baseline's name (with `baseline`).
+        var : str
+            The variable.
+        season : str
+            "ANN", "DJF", "MAM", "JJA" or "SON".
+        lev : float, optional
+            Pressure level (hPa) for a 3-D field.
+        baseline : bool, optional
+            Whether `case` is the baseline.
+
+        Returns
+        -------
+        dict or None
+            ``values`` (1-D, one per cell), ``weights``, ``lat`` and ``lon``;
+            None when `case` is not on a native grid, is plotted natively, or
+            has no native climo for `var` (and `lev`).
+        """
+        if self.adf.unstructured_plotting or not self.adf.native_grid.get(case, False):
+            return None
+        # End if
+        key = (case, var, lev, baseline)
+        if key not in self._native_fields:
+            if len(self._native_fields) > 8:
+                self._native_fields.clear()  # one variable's levels at a time
+            # End if
+            self._native_fields[key] = self._native_monthly(case, var, lev, baseline)
+        # End if
+        monthly = self._native_fields[key]
+        if monthly is None:
+            return None
+        # End if
+        values = utils.seasonal_mean(monthly["field"], season=season, is_climo=True)
+        return {
+            "values": np.asarray(values, dtype=float).ravel(),
+            "weights": monthly["weights"].ravel(),
+            "lat": monthly["lat"].ravel(),
+            "lon": monthly["lon"].ravel(),
+        }
+
+    def header_stats(self, case, var, season, test, ref, *, lev=None, domain=None):
+        """Mean, max and min for the test and reference map headers.
+
+        Both are taken over the cells where both plotted fields have data, so
+        that the two means are over the same area (observations with gaps,
+        below-ground levels, an ocean mask).  A side on a native grid plotted
+        on lat/lon is taken from its native climo, with its own cell areas,
+        over its cells whose nearest plotted cell is in that overlap.
+
+        Parameters
+        ----------
+        case : str
+            The test case.
+        var : str
+            The variable.
+        season : str
+            The season.
+        test, ref : xarray.DataArray
+            The test and reference fields as plotted, on one lat/lon grid.
+        lev : float, optional
+            Pressure level (hPa) of a 3-D field.
+        domain : list, optional
+            ``[west, east, south, north]``: only the latitudes from `south` to
+            `north` are used (the polar maps' caps).
+
+        Returns
+        -------
+        dict
+            ``{0: (mean, max, min, native), 1: (...)}`` for the test (0) and
+            reference (1) panels, `native` saying whether the numbers are from
+            the native grid.
+        """
+        keep = utils.overlap_mask(test, ref)
+        if domain is not None:
+            keep = keep & (keep["lat"] >= domain[2]) & (keep["lat"] <= domain[3])
+        # End if
+        sides = {0: (test, case, False), 1: (ref, self.ref_case_label, True)}
+        stats = {}
+        for idx, (field, name, is_ref) in sides.items():
+            native = None
+            if not (is_ref and self.adf.compare_obs):
+                native = self.native_header_field(
+                    name, var, season, lev=lev, baseline=is_ref
+                )
+            # End if
+            if native is not None:
+                ilat, ilon = utils.nearest_cells(
+                    native["lat"], native["lon"], keep["lat"], keep["lon"]
+                )
+                use = np.asarray(keep.transpose("lat", "lon"))[ilat, ilon]
+                stats[idx] = utils.overlap_stats(
+                    native["values"], native["weights"], use
+                ) + (True,)
+            else:
+                field = field.sel(lat=keep["lat"], lon=keep["lon"]).transpose(
+                    "lat", "lon"
+                )
+                wgt = np.cos(np.deg2rad(field["lat"])).broadcast_like(field)
+                stats[idx] = utils.overlap_stats(
+                    field, wgt, keep.transpose("lat", "lon")
+                ) + (False,)
+            # End if
+        # End for
+        return stats
 
     def timeseries_available(self, script_name, any_case=False):
         """Whether the cases (and a model baseline) have time series to read.
@@ -320,7 +626,7 @@ class AdfData:  # pylint: disable=too-many-public-methods
         self.adf.debug_log(msg)
         return False
 
-    def get_timeseries_file(self, case, field, hist_str=None):
+    def get_timeseries_file(self, case, field, hist_str=None, skip_gridded_copy=False):
         """Return list of test time series files.
 
         If hist_str is given, restrict the search to that history stream
@@ -337,7 +643,9 @@ class AdfData:  # pylint: disable=too-many-public-methods
         caseindex = self._case_index(case)
         if not ts_locs[caseindex]:
             return []
-        ts_loc = self.timeseries_dir(case, ts_locs[caseindex])
+        ts_loc = self.timeseries_dir(
+            case, ts_locs[caseindex], field, skip_gridded_copy=skip_gridded_copy
+        )
         if hist_str:
             ts_filenames = f"{case}.{hist_str}.{field}.*nc"
         else:
@@ -349,7 +657,7 @@ class AdfData:  # pylint: disable=too-many-public-methods
         )
 
     # Reference case (baseline/obs)
-    def get_ref_timeseries_file(self, field, hist_str=None):
+    def get_ref_timeseries_file(self, field, hist_str=None, skip_gridded_copy=False):
         """Return list of reference time series files.
 
         If hist_str is given, restrict the search to that history stream.
@@ -365,7 +673,11 @@ class AdfData:  # pylint: disable=too-many-public-methods
             # A baseline run on pre-made climatologies alone has none:
             return []
         ts_loc = self.timeseries_dir(
-            self.ref_case_label, self.adf.get_baseline_info("cam_ts_loc")
+            self.ref_case_label,
+            self.adf.get_baseline_info("cam_ts_loc"),
+            field,
+            baseline=True,
+            skip_gridded_copy=skip_gridded_copy,
         )
         if hist_str:
             ts_filenames = f"{self.ref_case_label}.{hist_str}.{field}.*nc"
@@ -451,12 +763,16 @@ class AdfData:  # pylint: disable=too-many-public-methods
             return None
         return self._timeseries_dataset(fils, self.ref_case_label, field, apply_scaling)
 
-    def load_timeseries_da(self, case, variablename):
+    def load_timeseries_da(self, case, variablename, skip_gridded_copy=False):
         """Return DataArray from time series file(s).
-        Uses defaults file to convert units.
+        Uses defaults file to convert units.  ``skip_gridded_copy=True`` reads a native
+        case's native time series rather than its gridded copy (see
+        :meth:`timeseries_dir`).
         """
         add_offset, scale_factor = self.get_value_converters(case, variablename)
-        fils = self.get_timeseries_file(case, variablename)
+        fils = self.get_timeseries_file(
+            case, variablename, skip_gridded_copy=skip_gridded_copy
+        )
         if not fils:
             warnings.warn(
                 "\t    WARNING: Did not find case time series file(s), "
@@ -471,14 +787,19 @@ class AdfData:  # pylint: disable=too-many-public-methods
             scale_factor=scale_factor,
         )
 
-    def load_reference_timeseries_da(self, field, apply_scaling=True):
+    def load_reference_timeseries_da(
+        self, field, apply_scaling=True, skip_gridded_copy=False
+    ):
         """Return a DataArray time series to be used as reference
         (aka baseline) for variable field.
 
         apply_scaling: bool
           If True, apply add_offset and scale_factor to data (if present).
+        skip_gridded_copy: bool
+          If True, read a native baseline's native time series rather than its
+          gridded copy (see :meth:`timeseries_dir`).
         """
-        fils = self.get_ref_timeseries_file(field)
+        fils = self.get_ref_timeseries_file(field, skip_gridded_copy=skip_gridded_copy)
         if not fils:
             warnings.warn(
                 "\t    WARNING: Did not find reference time series file(s), "
@@ -605,12 +926,12 @@ class AdfData:  # pylint: disable=too-many-public-methods
         )
 
     # Reference case (baseline/obs)
-    def load_reference_climo_dataset(self, case, field, apply_scaling=True, **kwargs):
+    def load_reference_climo_dataset(self, field, *, apply_scaling=True, **kwargs):
         """Return a Dataset from the reference (aka baseline) climo file of `field`.
 
         As :meth:`load_climo_dataset`.  The variable is converted under its
-        name in the reference file, which for observations need not be `field`;
-        `case` decides whether the observation converters are used.
+        name in the reference file, which for observations need not be `field`,
+        with the observation converters when the reference is observations.
         """
         fils = self.get_reference_climo_file(field)
         if not fils:
@@ -623,10 +944,10 @@ class AdfData:  # pylint: disable=too-many-public-methods
         if ds is None or not apply_scaling:
             return ds
         vname = self.ref_var_nam[field]  # name of variable in the reference data
-        ds[vname] = self.apply_conversion(ds[vname], field, case)
+        ds[vname] = self.apply_conversion(ds[vname], field, self._ref_source(field))
         return ds
 
-    def load_reference_climo_da(self, case, variablename, apply_scaling=True, **kwargs):
+    def load_reference_climo_da(self, variablename, *, apply_scaling=True, **kwargs):
         """Return DataArray from reference (aka baseline) climo file.
 
         Extra keyword arguments (e.g. ``unstructured_plotting``, ``mesh_file``)
@@ -643,7 +964,9 @@ class AdfData:  # pylint: disable=too-many-public-methods
             add_offset = 0
             scale_factor = 1
         else:
-            add_offset, scale_factor = self.get_value_converters(case, variablename)
+            add_offset, scale_factor = self.get_value_converters(
+                self._ref_source(variablename), variablename
+            )
         return self.load_da(
             fils,
             vname,
@@ -660,6 +983,9 @@ class AdfData:  # pylint: disable=too-many-public-methods
             fils = self.ref_var_loc.get(var, None)
             return [fils] if fils is not None else []
         ref_loc = self.adf.get_baseline_info("cam_climo_loc")
+        if not ref_loc:
+            # A baseline with no climo location has no climo files to find:
+            return []
         # Prefer stream-aware naming (in priority order), then fall back to the
         # older convention so pre-existing baseline climo files still work;
         # each with the climatology years first, as in get_climo_file:
@@ -771,7 +1097,7 @@ class AdfData:  # pylint: disable=too-many-public-methods
         )
 
     # Reference case (baseline/obs)
-    def get_ref_regrid_file(self, case, field):
+    def get_ref_regrid_file(self, field):
         """Return list of reference regridded files"""
         if self.adf.compare_obs:
             obs_loc = self.ref_var_loc.get(field, None)
@@ -783,7 +1109,7 @@ class AdfData:  # pylint: disable=too-many-public-methods
             # Named after the baseline's climatology years:
             fils = self._first_file(
                 self.model_rgrid_loc,
-                [f"{case}_{field}_baseline"],
+                [f"{self.ref_case_label}_{field}_baseline"],
                 self._ref_climo_years(),
             )
         return fils
@@ -805,14 +1131,103 @@ class AdfData:  # pylint: disable=too-many-public-methods
             self._case_climo_years(test_case),
         )
 
-    def _reference_files(self, case, field, kwargs):
+    def get_ref_on_case_grid_file(self, test_case, field):
+        """Return the reference for `field` on a coarser test case's grid, as a list.
+
+        Fields are compared on the coarser grid of the two.  When a test
+        case's lat/lon grid is clearly coarser than the reference's, the
+        regridding stage writes the reference onto the case's grid, as
+        {ref}_{case}_{field}_reference_on_case_grid_YYYY-YYYY.nc, named after
+        the case's climatology years.  Empty when there is none.
+        """
+        rlbl = self.ref_labels.get(field)
+        if rlbl is None or test_case is None:
+            return []
+        return self._first_file(
+            self.model_rgrid_loc,
+            [f"{rlbl}_{test_case}_{field}_reference_on_case_grid"],
+            self._case_climo_years(test_case),
+        )
+
+    def log_regrid_note(self, plot_type, case, field, unstructured_plotting=False):
+        """Write to the debug log the grid `case` and its reference are compared on.
+
+        The regridding stage writes into each file it makes how that side got
+        onto the grid the two are compared on (the "adf_regrid" global
+        attribute: the case's weights file and method, a lat/lon regrid, or a
+        remap onto the mesh).  This puts the two sides together in one line of
+        the debug log, so a reader knows which grid a plot's statistics are
+        computed on (a UXarray run and a gridded run of the same pair differ
+        for that reason).
+
+        One line per plot type and case: a variable is logged only when its
+        note differs from those already logged for that plot type and case
+        (e.g. a flux variable gridded with the conservative map).
+
+        Parameters
+        ----------
+        plot_type : str
+            The plotting script, e.g. "global_latlon_map".
+        case : str
+            The test case.
+        field : str
+            The variable.
+        unstructured_plotting : bool, optional
+            Whether the plot is on the native mesh, which decides which
+            reference file is read.
+
+        Returns
+        -------
+        str
+            The note, e.g. "Compared on the 192x288 lat/lon grid.  Test:
+            gridded from its native grid with map.nc (bilinear).  Baseline:
+            not regridded."  Empty when the test case has no file.
+        """
+        notes = self.__dict__.setdefault("_regrid_notes", {})
+        key = (case, field, bool(unstructured_plotting))
+        if key not in notes:
+            notes[key] = self._make_regrid_note(case, field, unstructured_plotting)
+        note = notes[key]
+        logged = self.__dict__.setdefault("_regrid_notes_logged", set())
+        if note and (plot_type, case, note) not in logged:
+            logged.add((plot_type, case, note))
+            self.adf.debug_log(f"regrid: {plot_type}, {case} ({field}): {note}")
+        return note
+
+    def _make_regrid_note(self, case, field, unstructured_plotting):
+        """Build :meth:`log_regrid_note`'s note from the files' attributes."""
+        kwargs = {"unstructured_plotting": unstructured_plotting}
+        # The files were found (and any warning given) when the data was loaded:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            test_fils = self._regrid_files(case, field, dict(kwargs))
+            ref_fils = self._reference_files(field, dict(kwargs, test_case=case))
+        if not test_fils:
+            return ""
+
+        def _read(fil):
+            with xr.open_dataset(fil, decode_times=False) as dset:
+                grid = utils.grid_label(dset[field] if field in dset else dset)
+                return grid, dset.attrs.get("adf_regrid", "")
+
+        grid, test_note = _read(test_fils[0])
+        ref_note = _read(ref_fils[0])[1] if ref_fils else ""
+        return (
+            f"Compared on the {grid}.  Test: {test_note or 'not regridded'}.  "
+            f"Baseline: {ref_note or 'not regridded'}."
+        )
+
+    def _reference_files(self, field, kwargs):
         """The reference file(s) to load for `field`, updating `kwargs` to match.
 
         A ``test_case`` in `kwargs` (removed from it) asks for the reference as
         that test case sees it: when plotting natively and the regridding stage
         put the reference onto the case's mesh, that file is used, opened on
-        the case's mesh.  Otherwise the usual reference regridded file, or with
-        'unstructured_plotting' the native climo (:meth:`_native_climo_fallback`).
+        the case's mesh; when the case's grid is coarser than the reference's,
+        the reference regridded onto the case's grid
+        (:meth:`get_ref_on_case_grid_file`).  Otherwise the usual reference
+        regridded file, or with 'unstructured_plotting' the native climo
+        (:meth:`_native_climo_fallback`).
         """
         test_case = kwargs.pop("test_case", None)
         if getattr(self.adf, "unstructured_plotting", False):
@@ -821,37 +1236,47 @@ class AdfData:  # pylint: disable=too-many-public-methods
                 idx = self.case_names.index(test_case)
                 kwargs["mesh_file"] = self.adf.mesh_files["test_mesh_file"][idx]
                 return fils
-        fils = self.get_ref_regrid_file(case, field)
+        fils = self.get_ref_on_case_grid_file(test_case, field)
+        if fils:
+            return fils
+        fils = self.get_ref_regrid_file(field)
+        if (
+            fils
+            and kwargs.get("unstructured_plotting", False)
+            and not self._on_native_dim(fils[0])
+        ):
+            # A lat/lon reference (observations, say) cannot be opened on a
+            # mesh; only its copy on the test case's mesh, above, can be used:
+            self._latlon_warning(self._ref_source(field), field)
+            return []
         if not fils:
             fils = self._native_climo_fallback(
-                case, field, self.get_reference_climo_file(field)
+                self._ref_source(field), field, self.get_reference_climo_file(field)
             )
         if not fils:
             warnings.warn(
                 "\t    WARNING: Did not find regridded file(s) for case: "
-                f"{case}, variable: {field}"
+                f"{self._ref_source(field)}, variable: {field}"
             )
         return fils
 
-    def load_reference_regrid_dataset(self, case, field, **kwargs):
+    def load_reference_regrid_dataset(self, field, **kwargs):
         """Return a data set to be used as reference (aka baseline) for variable field.
 
         Extra keyword arguments (e.g. ``unstructured_plotting``, ``mesh_file``)
         are passed on to :meth:`load_dataset`; ``test_case`` picks the
         reference on that test case's mesh (see :meth:`_reference_files`).
         """
-        fils = self._reference_files(case, field, kwargs)
+        fils = self._reference_files(field, kwargs)
         if not fils:
             return None
         return self.load_dataset(fils, **kwargs)
 
-    def load_reference_regrid_da(self, case, field, apply_scaling=None, **kwargs):
+    def load_reference_regrid_da(self, field, *, apply_scaling=None, **kwargs):
         """Return a data array to be used as reference (aka baseline) for variable field.
 
         Parameters
         ----------
-        case : str
-            Name of the reference (baseline or observational) data source.
         field : str
             ADF name of the variable to load.
         apply_scaling : bool, optional
@@ -867,14 +1292,14 @@ class AdfData:  # pylint: disable=too-many-public-methods
         """
         kwargs.pop("scale_factor", None)
         kwargs.pop("add_offset", None)
-        fils = self._reference_files(case, field, kwargs)
+        fils = self._reference_files(field, kwargs)
         if not fils:
             return None
         # Change the variable name from CAM standard to what is
         # listed in variable defaults for this observation field
         file_field = self.ref_var_nam[field] if self.adf.compare_obs else field
         add_offset, scale_factor = self._regrid_converters(
-            fils, file_field, case, field, apply_scaling
+            fils, file_field, self._ref_source(field), field, apply_scaling
         )
         # field, not file_field: an observation file names the variable its own
         # way, and the variable defaults are keyed by the ADF name
@@ -897,17 +1322,69 @@ class AdfData:  # pylint: disable=too-many-public-methods
         is already what is wanted.  Otherwise there is no fallback: a native
         climo is no stand-in for a lat/lon regridded file.  Its values are
         converted as a regridded file left by an older ADF would be (see
-        :meth:`_regrid_converters`), and a climo file on another grid is caught
-        by the plotting scripts' own same-grid checks.
+        :meth:`_regrid_converters`).
+
+        Only files on a native grid are handed back: a lat/lon climo (a lat/lon
+        case or observations) has to be put onto the mesh by the regridding
+        stage first.  Without a regridding script, the two things that stage
+        would have done are named in a warning, once per variable: putting a
+        lat/lon side onto the mesh, and interpolating to pressure levels.
         """
-        if not getattr(self.adf, "unstructured_plotting", False):
+        if not getattr(self.adf, "unstructured_plotting", False) or not climo_fils:
             return []
-        if climo_fils:
-            self.adf.debug_log(
-                f"No regridded file for case '{case}', variable '{field}'; "
-                "plotting its native climo file(s) instead."
+        if not self._on_native_dim(climo_fils[0]):
+            self._latlon_warning(case, field)
+            return []
+        if not self._regrid_step_configured() and self._has_levels(
+            climo_fils[0], field
+        ):
+            self._warn_once(
+                ("levels", field),
+                f"\t    WARNING: '{field}' has vertical levels, and with no "
+                "regridding script (such as 'regrid_and_vert_interp' in "
+                "'regridding_scripts') it is not interpolated to pressure "
+                "levels, so its pressure-level plots are skipped.",
             )
+        self.adf.debug_log(
+            f"No regridded file for case '{case}', variable '{field}'; "
+            "plotting its native climo file(s) instead."
+        )
         return climo_fils
+
+    @staticmethod
+    def _has_levels(fil, field):
+        """Whether `field` in the file has a vertical dimension ("lev" or "ilev")."""
+        with xr.open_dataset(fil, decode_times=False) as dset:
+            return field in dset and any(
+                dim in dset[field].dims for dim in utils.VERTICAL_DIMS
+            )
+
+    def _latlon_warning(self, label, field):
+        """Say, once, that `label`'s lat/lon `field` needs the regrid step to go on the mesh.
+
+        Only when no regridding script is configured: with one, the regridding
+        stage is what puts a lat/lon side onto the mesh, and says so itself
+        when it cannot.
+        """
+        if not self._regrid_step_configured():
+            self._warn_once(
+                ("latlon", label, field),
+                f"\t    WARNING: '{label}' data for '{field}' is on a lat/lon "
+                "grid, and with no regridding script (such as "
+                "'regrid_and_vert_interp' in 'regridding_scripts') it is not "
+                "put onto the native mesh, so it cannot be compared there.",
+            )
+
+    def _regrid_step_configured(self):
+        """Whether the config lists any regridding script."""
+        return bool(self.adf.read_config_var("regridding_scripts"))
+
+    def _warn_once(self, key, msg):
+        """Warn with `msg`, unless the warning for `key` was given already."""
+        given = self.__dict__.setdefault("_warnings_given", set())
+        if key not in given:
+            given.add(key)
+            warnings.warn(msg)
 
     def _regrid_converters(self, fils, file_field, case, field, apply_scaling):
         """Return the (add_offset, scale_factor) to use for a regridded file.
@@ -1225,9 +1702,9 @@ class AdfData:  # pylint: disable=too-many-public-methods
     def _tem_converters(self, field, obs=False):
         """``(add_offset, scale_factor)`` for a TEM field, from the variable defaults.
 
-        Read directly rather than through :meth:`get_value_converters`, which
-        only knows the variables in 'diag_var_list' -- and the TEM fields are
-        not diagnosed from time series, so they are not listed there.
+        Read directly rather than through :meth:`get_value_converters`: the
+        observation TEM file has no entry in the observation lists, so
+        whether these are observations is said with `obs` instead.
         """
         vres = self.adf.variable_defaults.get(field, {})
         prefix = "obs_" if obs else ""
@@ -1347,8 +1824,7 @@ class AdfData:  # pylint: disable=too-many-public-methods
             converters are used.  Defaults to `field`'s test-case converters.
         converters : tuple, optional
             ``(add_offset, scale_factor)`` to use instead of
-            :meth:`get_value_converters`, for a variable that is not in
-            'diag_var_list' (which that method needs).
+            :meth:`get_value_converters` (the TEM loaders pass their own).
 
         Returns
         -------
@@ -1452,29 +1928,45 @@ class AdfData:  # pylint: disable=too-many-public-methods
 
     # Get variable conversion defaults, if applicable
     def get_value_converters(self, case, variablename):
-        """
-        Get variable defaults if applicable
+        """Return the variable-defaults conversion of `variablename` for `case`.
 
-           - This is to get any scale factors or off-sets
+        Parameters
+        ----------
+        case : str
+            Name of the case the data belongs to: a test case, the baseline,
+            or the observation source (see :meth:`_ref_source`).
+        variablename : str
+            ADF name of the variable, i.e. the key into the variable defaults.
 
         Returns
         -------
-           add_offset - int/float
-           scale_factor - int/float
+        tuple
+            ``(add_offset, scale_factor)``; ``(0, 1)`` when the variable has
+            no entry in the variable defaults.
+
+        Notes
+        -----
+        Observations use ``obs_add_offset``/``obs_scale_factor``; every model
+        case uses ``add_offset``/``scale_factor``.  Which one `case` is comes
+        from the case alone, not from whether `variablename` has an
+        observation file: deciding by that dropped the model's own conversion
+        for every variable without observations when comparing against them.
+        A caller that needs raw model units (surface pressure for vertical
+        interpolation, say) loads with ``apply_scaling=False``.
         """
-        add_offset = 0
-        scale_factor = 1
-        res = self.adf.variable_defaults
-        if variablename in res:
-            vres = res[variablename]
-            if variablename in self.ref_labels:
-                if (case == self.ref_labels[variablename]) and (self.adf.compare_obs):
-                    scale_factor = vres.get("obs_scale_factor", 1)
-                    add_offset = vres.get("obs_add_offset", 0)
-                else:
-                    scale_factor = vres.get("scale_factor", 1)
-                    add_offset = vres.get("add_offset", 0)
+        vres = self.adf.variable_defaults.get(variablename)
+        if not isinstance(vres, dict):
+            return 0, 1
+        prefix = "obs_" if self._is_obs_source(case, variablename) else ""
+        add_offset = vres.get(f"{prefix}add_offset", 0)
+        scale_factor = vres.get(f"{prefix}scale_factor", 1)
         return add_offset, scale_factor
+
+    def _is_obs_source(self, case, variablename):
+        """Whether `case` names the observations `variablename` is compared to."""
+        if not self.adf.compare_obs or case is None:
+            return False
+        return case in (self.ref_labels.get(variablename), self.ref_case_label)
 
     def _ensure_scaling_kwargs(self, case, variablename, kwargs):
         """Ensure scale_factor/add_offset are present without overwriting or double counting explicit values."""

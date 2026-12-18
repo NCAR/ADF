@@ -193,7 +193,7 @@ def meridional_mean(adfobj):
         odata = None
         if has_ref_var:
             odata = adfobj.data.load_reference_regrid_da(
-                base_name, var, **_native_kwargs(adfobj, adfobj.data.ref_case_label)
+                var, **_native_kwargs(adfobj, adfobj.data.ref_case_label)
             )
             # Check if regridded file exists, if not plot the test case(s) on their own
             if odata is None:
@@ -267,13 +267,24 @@ def meridional_mean(adfobj):
                 # The regridding step put the lat/lon reference onto this
                 # case's mesh (see AdfData._reference_files):
                 on_mesh = adfobj.data.load_reference_regrid_da(
-                    base_name, var, test_case=case_name,
+                    var, test_case=case_name,
                     **_native_kwargs(adfobj, case_name)
                 )
                 if on_mesh is not None:
                     case_odata = on_mesh
                     case_dims_ref = utils.validate_dims(on_mesh, ["lat", "lev"])
                     case_unstruct_ref = True
+            elif (
+                has_ref_var
+                and not unstruct_ref
+                and adfobj.data.get_ref_on_case_grid_file(case_name, var)
+            ):
+                # This case is on a coarser grid than the reference, so the
+                # regridding step put the reference onto the case's grid:
+                on_grid = adfobj.data.load_reference_regrid_da(var, test_case=case_name)
+                if on_grid is not None:
+                    case_odata = on_grid
+                    case_dims_ref = utils.validate_dims(on_grid, ["lat", "lev"])
             has_lev = case_dims_ref["has_lev"]
             if mdata is not None:
                 has_dims = utils.validate_dims(mdata, ["lat", "lev"])
@@ -361,6 +372,12 @@ def meridional_mean(adfobj):
                 def make_plot(wks, log_p):
                     """Test vs baseline, or whichever of the two has data."""
                     if (mdata is not None) and (case_odata is not None):
+                        # Log the grid the panels are compared on, and how
+                        # each side got onto it:
+                        adfobj.data.log_regrid_note(
+                            "meridional_mean", case_name, var,
+                            unstructured_plotting=vres.get("unstructured_plotting", False),
+                        )
                         pf.plot_meridional_mean_and_save(
                             adfobj,
                             wks,

@@ -73,8 +73,8 @@ def _adf(ds_pres, ds_hist=None):
     """
     return SimpleNamespace(
         data=SimpleNamespace(
-            load_timeseries_dataset=lambda case, field: ds_pres,
-            load_reference_timeseries_dataset=lambda field: ds_pres,
+            load_timeseries_dataset=lambda case, field, **_kw: ds_pres,
+            load_reference_timeseries_dataset=lambda field, **_kw: ds_pres,
             load_history_dataset=lambda *args, **kwargs: ds_hist,
             load_reference_history_dataset=lambda *args, **kwargs: ds_hist,
         )
@@ -97,7 +97,7 @@ def test_baseline_reads_the_reference_time_series():
     """The baseline (case_name None) takes its pressure from the reference time series."""
     ds_pres = _pressure([(2, 1), (2, 2)])
     adf = _adf(None)
-    adf.data.load_reference_timeseries_dataset = lambda field: ds_pres
+    adf.data.load_reference_timeseries_dataset = lambda field, **_kw: ds_pres
     pzm = tem_pressure(adf, None, _tem(MONTHLY), "lev")
     assert pzm.isel(lev=0, zalat=0).values.tolist() == [201.0, 202.0]
 

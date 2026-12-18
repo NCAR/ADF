@@ -27,6 +27,14 @@ DEFAULT_PLEVS_Pa = np.array(DEFAULT_PLEVS, dtype=float) * 100.0
 # Native grid dimensions: CAM's "ncol" and CLM's "lndgrid":
 UNSTRUCTURED_DIMS = ("ncol", "lndgrid")
 
+# Resolution notes already printed, so each is said once per run (see _note_once).
+_NOTED = set()
+
+# When a finer field is regridded onto a coarser grid, a coarse cell is kept
+# only if source cells with data cover at least this fraction of it (xESMF's
+# na_thres is the largest missing fraction allowed).  See _regrid_to_coarser.
+COARSEN_NA_THRES = 0.5
+
 
 def _interp_levels(adf):
     """The pressure levels to interpolate onto, in Pa.
@@ -143,23 +151,28 @@ def regrid_and_vert_interp(adf):
             regridded_file_loc = output_loc / utils.year_tagged_names(
                 f'{target_name}_{case_name}_{var}_regridded', syear, eyear)[0]
 
-            if regridded_file_loc.is_file() and not overwrite_regrid:
-                print(f"\t INFO: Regridded file already exists, skipping: {regridded_file_loc}")
+            climo_files = lambda: adf.data.get_climo_file(case_name, var)
+            if _reuse_existing(
+                regridded_file_loc,
+                climo_files,
+                overwrite_regrid,
+                "Regridded file",
+                find_signature=lambda: _climo_gridding_signature(
+                    adf, case_name, case_idx, climo_files()
+                ),
+            ):
                 continue
-            
-            if regridded_file_loc.is_file() and overwrite_regrid:
-                regridded_file_loc.unlink()
 
 
             model_ds = adf.data.load_climo_dataset(case_name, var)
-            ref_ds = adf.data.load_reference_climo_dataset(adf.data.ref_case_label, var)
+            ref_ds = adf.data.load_reference_climo_dataset(var)
             if not ref_ds:
                 # The reference only supplies the target grid (the vertical
                 # target is the fixed pressure levels), and its regridded file
                 # is on that same grid -- so a baseline whose climo files are
                 # gone but whose regridded files are still here will do:
                 ref_ds = adf.data.load_reference_regrid_dataset(
-                    adf.data.ref_case_label, var
+                    var
                 )
                 if ref_ds:
                     adf.debug_log(
@@ -172,6 +185,21 @@ def regrid_and_vert_interp(adf):
             if not model_ds:
                 print(f"\t ERROR: Missing model data for {var}. Skipping.")
                 continue
+
+            # How this case got onto the grid the plots compare on, written
+            # into its regridded file for the plots' debug-log note.  A native
+            # case not plotted natively is gridded first, here from native
+            # climo or before from its time series:
+            gridding_note = ""
+            gridding_signature = None
+            if getattr(adf, "native_grid", {}).get(case_name, False) and not adf.unstructured_plotting:
+                gridding_note = _gridding_note(
+                    adf, var, case_idx, from_climo=_is_unstructured(model_ds)
+                )
+                # Native climo is gridded below; record the settings used:
+                gridding_signature = _climo_gridding_signature(
+                    adf, case_name, case_idx, adf.data.get_climo_file(case_name, var)
+                )
 
             # Native-grid data that is not being plotted natively goes onto
             # its lat/lon grid first; from here on it is handled exactly like
@@ -213,9 +241,37 @@ def regrid_and_vert_interp(adf):
                     )
                     continue
 
+            if ref_mesh and utils.coarser_grid(model_da, ref_ds) == "test":
+                _note_once(
+                    ("mesh", case_name),
+                    f"\t    WARNING: '{case_name}' is on a coarser grid than the "
+                    f"reference's mesh, so putting it onto that mesh interpolates "
+                    "it to a resolution it does not have."
+                )
+
+            # Compare on the coarser grid: when this case's lat/lon grid is
+            # clearly coarser than the reference's, the reference goes onto the
+            # case's grid (written for this case alone) and the case keeps its
+            # own grid.  Otherwise the case goes onto the reference's grid, as
+            # before; on the same grid nothing is regridded.
+            target_ds = ref_ds
+            if (
+                not _is_unstructured(model_da)
+                and not _is_unstructured(ref_ds)
+                and utils.coarser_grid(model_da, ref_ds) == "test"
+                and _write_reference_on_case_grid(
+                    adf, case_name, var, target_name, model_da, output_loc,
+                    overwrite_regrid, (syear, eyear),
+                )
+            ):
+                target_ds = model_ds
+
             # --- Horizontal Regridding ---
             regridded_da = _handle_horizontal_regridding(
-                model_da, ref_ds, output_loc, mesh_file=ref_mesh
+                model_da, target_ds, output_loc, mesh_file=ref_mesh
+            )
+            regrid_note = _join_notes(
+                gridding_note, _horizontal_note(model_da, target_ds, regridded_da)
             )
             regridded_da.attrs.update(original_attrs)
             # --- Vertical Interpolation ---
@@ -235,7 +291,7 @@ def regrid_and_vert_interp(adf):
                     pres_name = pres_source.name
                     original_pres_attrs = pres_source.attrs.copy()
                     pres_da = _handle_horizontal_regridding(
-                        pres_source, ref_ds, output_loc, mesh_file=ref_mesh
+                        pres_source, target_ds, output_loc, mesh_file=ref_mesh
                     )
                     pres_da.attrs.update(original_pres_attrs)
                     pres_da = _pressure_in_pa(pres_da, name=pres_name)
@@ -253,7 +309,7 @@ def regrid_and_vert_interp(adf):
                             continue
                         original_ps_attrs = ps_da_source.attrs.copy()
                         ps_da = _handle_horizontal_regridding(
-                            ps_da_source, ref_ds, output_loc, mesh_file=ref_mesh
+                            ps_da_source, target_ds, output_loc, mesh_file=ref_mesh
                         )
                         ps_da.attrs.update(original_ps_attrs)
                     ps_da = _pressure_in_pa(ps_da, name="PS")
@@ -281,7 +337,7 @@ def regrid_and_vert_interp(adf):
                 and var_default_dict["mask"].lower() == "ocean"
             ):
                 ocn_frac_da = _get_ocean_fraction(
-                    adf, case_name, target_name, output_loc, ref_ds, (syear, eyear),
+                    adf, case_name, target_name, output_loc, target_ds, (syear, eyear),
                     mesh_file=ref_mesh,
                 )
                 if ocn_frac_da is None:
@@ -315,9 +371,23 @@ def regrid_and_vert_interp(adf):
                 # Provenance: this file may be reused by a later run, which will
                 # not repeat the choice or say anything about it.
                 test_attrs_dict["vert_interp_pressure"] = pressure_note
+            if regrid_note:
+                test_attrs_dict[REGRID_NOTE_ATTR] = regrid_note
+            if gridding_signature:
+                test_attrs_dict.update(gridding_signature)
             final_ds = final_ds.assign_attrs(test_attrs_dict)
             save_to_nc(final_ds, regridded_file_loc)
 
+    if getattr(adf, "unstructured_plotting", False) or any(
+        getattr(adf, "native_grid", {}).values()
+    ):
+        adf.debug_log(
+            "regrid: plot statistics (means, RMSE, differences) are computed on "
+            "the grid named in the 'regrid:' lines the plots log.  With "
+            "'unstructured_plotting: true' a native case is compared on its "
+            "native mesh, and without it on a lat/lon grid, so the same pair of "
+            "cases gives slightly different statistics in the two modes."
+        )
     print("  ...CAM climatologies have been regridded successfully.")
 
 
@@ -440,7 +510,8 @@ def _find_surface_pressure(dset, adf, case=None):
         fils = adf.data.get_reference_climo_file('PS')
         ps_ds = adf.data.load_dataset(fils) if fils else None
     else:
-        ps_ds = adf.data.load_climo_dataset(case, 'PS')
+        # Raw, in Pa: the defaults convert PS to hPa for plotting.
+        ps_ds = adf.data.load_climo_dataset(case, 'PS', apply_scaling=False)
     ps_ds = _to_latlon(adf, ps_ds, 'PS', case_name=case)
     if ps_ds is None or 'PS' not in ps_ds:
         return None
@@ -478,7 +549,7 @@ def _find_pressure_field(dset, adf, level_dim, case=None):
         fils = adf.data.get_reference_climo_file(name)
         pres_ds = adf.data.load_dataset(fils) if fils else None
     else:
-        pres_ds = adf.data.load_climo_dataset(case, name)
+        pres_ds = adf.data.load_climo_dataset(case, name, apply_scaling=False)
     pres_ds = _to_latlon(adf, pres_ds, name, case_name=case)
     if pres_ds is None or name not in pres_ds:
         return None
@@ -555,14 +626,34 @@ def _write_reference_files(
 
         # Named after the baseline's climatology years:
         baseline_file = output_loc / utils.year_tagged_names(f'{base}_{var}_baseline', syear, eyear)[0]
-        if baseline_file.is_file() and not overwrite:
-            print(f"\t INFO: Baseline file already exists, skipping: {baseline_file}")
+        base_climo = lambda: adf.data.get_reference_climo_file(var)
+        if _reuse_existing(
+            baseline_file,
+            base_climo,
+            overwrite,
+            "Baseline file",
+            find_signature=lambda: _climo_gridding_signature(
+                adf, base, None, base_climo()
+            ),
+        ):
             continue
 
-        ref_ds = adf.data.load_reference_climo_dataset(base, var)
+        ref_ds = adf.data.load_reference_climo_dataset(var)
         if ref_ds is None:
             print(f"\t ERROR: Missing reference data for {var}. Skipping.")
             continue
+        # How the baseline got onto its lat/lon grid, for the plots' debug-log
+        # note (see REGRID_NOTE_ATTR):
+        gridding_note = ""
+        gridding_signature = None
+        if getattr(adf, "native_grid", {}).get(base, False) and not adf.unstructured_plotting:
+            gridding_note = _gridding_note(
+                adf, var, from_climo=_is_unstructured(ref_ds)
+            )
+            # Native climo is gridded below; record the settings used:
+            gridding_signature = _climo_gridding_signature(
+                adf, base, None, adf.data.get_reference_climo_file(var)
+            )
         # A native-grid baseline that is not being plotted natively goes onto
         # its lat/lon grid, which then becomes the target grid for the cases:
         ref_ds = _to_latlon(adf, ref_ds, var, save=True)
@@ -621,6 +712,10 @@ def _write_reference_files(
         }
         if pressure_note:
             baseline_attrs["vert_interp_pressure"] = pressure_note
+        if gridding_note:
+            baseline_attrs[REGRID_NOTE_ATTR] = gridding_note
+        if gridding_signature:
+            baseline_attrs.update(gridding_signature)
         final_ds = final_ds.assign_attrs(baseline_attrs)
         save_to_nc(final_ds, baseline_file)
 
@@ -684,7 +779,7 @@ def _write_reference_on_mesh(
             f"for '{var}' cannot be put onto its grid."
         )
         return False
-    fils = adf.data.get_ref_regrid_file(adf.data.ref_case_label, var)
+    fils = adf.data.get_ref_regrid_file(var)
     if not fils:
         return False
     ref_ds = xr.open_dataset(fils[0])
@@ -698,6 +793,17 @@ def _write_reference_on_mesh(
             f"({', '.join(ref_da.dims)}), so it cannot be put onto the mesh."
         )
         return False
+
+    if utils.coarser_grid(model_ds, ref_da) == "ref":
+        # Plotting on the mesh is the point of 'unstructured_plotting', so the
+        # remap still happens, but it cannot add detail the reference lacks:
+        _note_once(
+            ("mesh", case_name, len(ref_da.lat), len(ref_da.lon)),
+            f"\t    WARNING: The reference ({len(ref_da.lat)}x{len(ref_da.lon)} lat/lon) "
+            f"is coarser than the mesh of '{case_name}'.  It is still put onto the "
+            "mesh, which interpolates it to a resolution it does not have; "
+            "differences at the mesh's finest scales are not meaningful."
+        )
 
     native_dim = next(dim for dim in UNSTRUCTURED_DIMS if dim in model_ds.dims)
     out = _on_native_dim(_latlon_to_mesh(ref_da, mesh_file, output_loc), ref_da, native_dim)
@@ -716,10 +822,240 @@ def _write_reference_on_mesh(
             reference_file=str(fils[0]),
             mesh_file=str(mesh_file),
             remapped_for_case=case_name,
+            **{
+                REGRID_NOTE_ATTR: _join_notes(
+                    ref_ds.attrs.get(REGRID_NOTE_ATTR),
+                    f"remapped from {utils.grid_label(ref_da)} onto this case's "
+                    f"{utils.grid_label(out)} "
+                    f"({_method_name(out.attrs.get('remap_method'))})",
+                )
+            },
         )
     )
     save_to_nc(final_ds, out_file)
     return True
+
+
+def _write_reference_on_case_grid(
+    adf, case_name, var, target_name, model_da, output_loc, overwrite, years
+):
+    """Write the reference for `var` onto a coarser test case's lat/lon grid.
+
+    Fields are compared on the coarser of the two grids, so that neither is
+    interpolated to a resolution it does not have.  When a test case's grid is
+    clearly coarser than the reference's (see :func:`adf_utils.coarser_grid`),
+    the reference file as the plots would read it -- the baseline file written
+    by `_write_reference_files`, already on the pressure levels, or the
+    observation file -- is regridded onto the case's grid with area-conserving
+    weights, normalised so that missing cells (below ground, masked) leave the
+    others' average unchanged.  It is written as
+    {ref}_{case}_{var}_reference_on_case_grid_YYYY-YYYY.nc (the case's years),
+    keeping the variable's name and attributes, so it is converted when
+    plotted exactly as the reference's own file would be.  AdfData picks it
+    for this case (see AdfData.get_ref_on_case_grid_file).
+
+    Parameters
+    ----------
+    adf : AdfDiag
+        The diagnostics object.
+    case_name : str
+        Name of the test case.
+    var : str
+        ADF name of the variable.
+    target_name : str
+        Label of the reference data set.
+    model_da : xarray.DataArray
+        The case's field, on its lat/lon grid.
+    output_loc : pathlib.Path
+        The regrid output directory.
+    overwrite : bool
+        Rewrite an existing file.
+    years : tuple
+        The case's climatology (first, last) years, which name the file.
+
+    Returns
+    -------
+    bool
+        True when the reference is on the case's grid (written now or before).
+    """
+    out_file = output_loc / utils.year_tagged_names(
+        f"{target_name}_{case_name}_{var}_reference_on_case_grid", *years)[0]
+    fils = adf.data.get_ref_regrid_file(var)
+    if _reuse_existing(out_file, lambda: fils, overwrite, "Reference on the case's grid"):
+        return True
+    if not fils:
+        return False
+    ref_ds = xr.open_dataset(fils[0])
+    file_field = adf.data.ref_var_nam[var] if adf.compare_obs else var
+    if file_field not in ref_ds:
+        return False
+    ref_da = ref_ds[file_field]
+    if not ("lat" in ref_da.dims and "lon" in ref_da.dims):
+        return False
+
+    _note_once(
+        ("coarser", case_name, target_name),
+        f"\t NOTE: '{case_name}' ({len(model_da.lat)}x{len(model_da.lon)}) is on a "
+        f"coarser grid than '{target_name}' ({len(ref_da.lat)}x{len(ref_da.lon)}), so "
+        f"'{target_name}' is regridded onto the case's grid, not the other way round."
+    )
+    out = _regrid_to_coarser(ref_da, model_da, output_loc)
+    final_ds = out.to_dataset(name=file_field)
+    final_ds = final_ds.assign_attrs(
+        dict(
+            ref_ds.attrs,
+            adf_user=adf.user,
+            reference_file=str(fils[0]),
+            regridded_for_case=case_name,
+            **{
+                REGRID_NOTE_ATTR: _join_notes(
+                    ref_ds.attrs.get(REGRID_NOTE_ATTR),
+                    f"regridded from {utils.grid_label(ref_da)} to this case's "
+                    f"{utils.grid_label(out)} (conservative)",
+                )
+            },
+        )
+    )
+    if out_file.is_file():
+        out_file.unlink()
+    save_to_nc(final_ds, out_file)
+    return True
+
+
+def _regrid_to_coarser(source_da, target_like, regrid_loc):
+    """Regrid a lat/lon field onto a coarser lat/lon grid, conserving area means.
+
+    Uses xESMF's normalised conservative method and skips missing source
+    cells, so a target cell partly over missing cells (below ground on a
+    pressure level, or masked) is the average of the cells that have data --
+    but only when they cover at least half of it (`COARSEN_NA_THRES`).  A
+    coastal cell with only a sliver of ocean in a masked ocean field is left
+    missing, rather than taking the sliver's value for the whole cell.
+    The weights are kept in `regrid_loc`/regrid_weights.
+
+    Parameters
+    ----------
+    source_da : xarray.DataArray
+        The finer field.
+    target_like : xarray.DataArray or xarray.Dataset
+        Data on the target grid.
+    regrid_loc : pathlib.Path
+        The regrid output directory.
+
+    Returns
+    -------
+    xarray.DataArray
+        `source_da` on the target grid, with its attributes.
+    """
+    source_grid = utils.create_clean_grid(source_da)
+    target_grid = utils.create_clean_grid(target_like)
+    method = "conservative_normed"
+    weights_dir = Path(regrid_loc) / "regrid_weights"
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    weights_file = weights_dir / (
+        f"weights_structured_{len(source_da.lat)}_{len(source_da.lon)}_to_"
+        f"structured_{len(target_like.lat)}_{len(target_like.lon)}_{method}.nc"
+    )
+    if weights_file.exists():
+        regridder = xe.Regridder(source_grid, target_grid, method, weights=str(weights_file))
+    else:
+        regridder = xe.Regridder(source_grid, target_grid, method)
+        regridder.to_netcdf(weights_file)
+    out = regridder(source_da, keep_attrs=True, skipna=True, na_thres=COARSEN_NA_THRES)
+    out.attrs.update(source_da.attrs)
+    return out
+
+
+def _note_once(key, message):
+    """Print `message` the first time `key` comes up in this run."""
+    if key not in _NOTED:
+        _NOTED.add(key)
+        print(message)
+
+
+# How each regridded file got onto the grid the plots compare on is written into
+# it as the global attribute REGRID_NOTE_ATTR, one step per regrid, joined with
+# REGRID_NOTE_JOIN.  The plots write it to the debug log (AdfData.log_regrid_note); a
+# file with no such attribute was not regridded.
+REGRID_NOTE_ATTR = "adf_regrid"
+REGRID_NOTE_JOIN = "; then "
+
+
+def _method_name(method):
+    """A regrid method as the notes name it."""
+    method = str(method or "conservative")
+    if method.startswith("coserv"):
+        # The baseline's 'conservative' is stored with this spelling (adf_info).
+        return "conservative"
+    if method.startswith("ESMF"):
+        # _latlon_to_mesh's ESMF weights are always conservative:
+        return "ESMF conservative"
+    if method.startswith("uxarray "):
+        method = method[len("uxarray "):] + ", uxarray"
+    return method.replace("inverse_distance_weighted", "inverse-distance").replace("_", " ")
+
+
+def _join_notes(*notes):
+    """The regrid steps that happened, in order, as one note."""
+    return REGRID_NOTE_JOIN.join(note for note in notes if note)
+
+
+def _gridding_note(adf, var, case_idx=None, from_climo=True):
+    """How a native case's `var` got onto its lat/lon grid, as the config sets it.
+
+    From native climo (`from_climo`) the regridding stage grids it with the
+    case's 'weights_file' and 'regrid_method' (see `_to_latlon`).  Otherwise
+    the climo was made from gridded time series, for which a variable marked
+    'regrid_conservative' uses the case's 'conservative_weights_file', if it
+    has one (see AdfDiag.grid_native_time_series).
+
+    Parameters
+    ----------
+    adf : AdfDiag
+        The diagnostics object.
+    var : str
+        The variable.
+    case_idx : int, optional
+        The test case's index; omit it for the baseline.
+    from_climo : bool, optional
+        Whether the native climo is gridded here rather than its time series.
+
+    Returns
+    -------
+    str
+    """
+    wgt_files = adf.latlon_wgt_files
+    if case_idx is None:
+        wgts = wgt_files["baseline_wgts_file"]
+        cons = wgt_files.get("baseline_cons_wgts_file")
+        method = adf.latlon_regrid_method["baseline_regrid_method"]
+    else:
+        wgts = wgt_files["test_wgts_file"][case_idx]
+        cons_files = wgt_files.get("test_cons_wgts_file") or []
+        cons = cons_files[case_idx] if case_idx < len(cons_files) else None
+        method = adf.latlon_regrid_method["test_regrid_method"][case_idx]
+    var_default = (adf.variable_defaults or {}).get(var) or {}
+    if not from_climo and cons and var_default.get("regrid_conservative", False):
+        wgts, method = cons, "conservative"
+    wgts_name = Path(wgts).name if wgts else "its weights file"
+    return f"gridded from its native grid with {wgts_name} ({_method_name(method)})"
+
+
+def _horizontal_note(source_da, target_grid, regridded_da):
+    """What `_handle_horizontal_regridding` did to `source_da`, or "" if nothing."""
+    if _is_unstructured(source_da):
+        return ""
+    if _is_unstructured(target_grid):
+        return (
+            f"remapped from {utils.grid_label(source_da)} onto the reference's mesh "
+            f"({_method_name(regridded_da.attrs.get('remap_method'))})"
+        )
+    if utils.same_latlon_grid(source_da, target_grid):
+        return ""
+    return (
+        f"regridded from {utils.grid_label(source_da)} to "
+        f"{utils.grid_label(regridded_da)} (conservative)"
+    )
 
 
 def _on_native_dim(on_mesh, source_da, native_dim):
@@ -810,6 +1146,10 @@ def _handle_horizontal_regridding(
         native_dim = next(dim for dim in UNSTRUCTURED_DIMS if dim in target_grid.dims)
         on_mesh = _latlon_to_mesh(source_da, mesh_file, regrid_loc)
         return _on_native_dim(on_mesh, source_da, native_dim)
+    # Already on the target grid (the same grid, or a coarser case that keeps
+    # its own): regridding would only alter it, e.g. the polar rows.
+    if utils.same_latlon_grid(source_da, target_grid):
+        return source_da
 
     # Generate a unique name for the weights file
     source_grid_type = "unstructured" if "ncol" in source_da.dims else "structured"
@@ -1013,7 +1353,7 @@ def _get_ocean_fraction(
         f"{target_name}_{case_name}_OCNFRAC_regridded", *years)[0]
     if ocn_frac_path.exists():
         return xr.open_dataset(ocn_frac_path)["OCNFRAC"]
-    ocn_frac_ds = adf.data.load_climo_dataset(case_name, "OCNFRAC")
+    ocn_frac_ds = adf.data.load_climo_dataset(case_name, "OCNFRAC", apply_scaling=False)
     ocn_frac_ds = _to_latlon(adf, ocn_frac_ds, "OCNFRAC", case_name=case_name)
     if ocn_frac_ds is None or "OCNFRAC" not in ocn_frac_ds:
         return None
@@ -1093,6 +1433,100 @@ def _keep_native_area(final_ds, source_ds):
                 final_ds[name] = source_ds[name]
 
 
+def _reuse_existing(out_file, find_inputs, overwrite, label, find_signature=None):
+    """Whether an existing regrid output can be reused as it is.
+
+    It can when it exists, 'cam_overwrite_regrid' is off and none of the files
+    it was made from has changed since it was written.  A file that
+    is out of date, or that is to be overwritten, is removed so that it is made
+    again.
+
+    Parameters
+    ----------
+    out_file : pathlib.Path
+        The output file.
+    find_inputs : callable
+        Returns the climo (or observation) files it is made from; called only
+        when `out_file` exists and is not to be overwritten.
+    find_signature : callable, optional
+        Returns the gridding settings (:func:`adf_utils.gridding_signature`)
+        `out_file` must record, or ``None`` when no gridding is involved: for
+        native climo gridded here (see :func:`_climo_gridding_signature`), a
+        change of 'weights_file', 'regrid_method' or 'latlon_file' makes no
+        input file newer, so it is caught this way.
+    overwrite : bool
+        'cam_overwrite_regrid'.
+    label : str
+        What the file is, for the message ("Regridded file", ...).
+
+    Returns
+    -------
+    bool
+        True to skip making it.
+    """
+    if not out_file.is_file():
+        return False
+    if not overwrite:
+        newer = utils.newer_inputs(out_file, find_inputs())
+        problem = (
+            f"is older than its input ({utils.stale_note(newer)})" if newer else None
+        )
+        signature = find_signature() if (find_signature and not problem) else None
+        if signature:
+            with xr.open_dataset(out_file, decode_times=False) as out_ds:
+                problem = utils.gridding_signature_problem(dict(out_ds.attrs), signature)
+        if not problem:
+            print(f"\t INFO: {label} already exists, skipping: {out_file}")
+            return True
+        print(f"\t INFO: {label} {problem}, so it will be made again: {out_file}")
+    out_file.unlink()
+    return False
+
+
+def _climo_gridding_signature(adf, case_name, case_idx, climo_files):
+    """The settings native climo is gridded with in this step, or None.
+
+    Only a native-grid case that is not plotted natively and whose climo is
+    still on its native grid (pre-made native climo, or climo made from native
+    time series) is gridded here, by :func:`_to_latlon`; its regridded file
+    records these settings so that a later run can tell whether they changed.
+
+    Parameters
+    ----------
+    adf : AdfDiag
+        The diagnostics object.
+    case_name : str
+        The case (or the baseline's name).
+    case_idx : int or None
+        The test case's position, or ``None`` for the baseline.
+    climo_files : list
+        The case's climo file(s) for the variable.
+
+    Returns
+    -------
+    dict or None
+        :func:`adf_utils.gridding_signature` of the weights file, method and
+        'latlon_file' :func:`_to_latlon` uses, or ``None`` when nothing is
+        gridded here.
+    """
+    if not getattr(adf, "native_grid", {}).get(case_name, False):
+        return None
+    if adf.unstructured_plotting or not climo_files:
+        return None
+    with xr.open_dataset(climo_files[0], decode_times=False) as climo_ds:
+        if not _is_unstructured(climo_ds):
+            return None
+    if case_idx is None:
+        wgt_file = adf.latlon_wgt_files["baseline_wgts_file"]
+        method = adf.latlon_regrid_method["baseline_regrid_method"]
+        latlon_file = adf.latlon_files["baseline_latlon_file"]
+    else:
+        wgt_file = adf.latlon_wgt_files["test_wgts_file"][case_idx]
+        method = adf.latlon_regrid_method["test_regrid_method"][case_idx]
+        latlon_file = adf.latlon_files["test_latlon_file"][case_idx]
+    return utils.gridding_signature(wgt_file, method, latlon_file, False)
+
+
 def _to_latlon(adf, dset, var, case_name=None, save=False):
     """Put native-grid climo data onto its lat/lon grid, unless plotting natively.
 
@@ -1117,8 +1551,12 @@ def _to_latlon(adf, dset, var, case_name=None, save=False):
     case_name : str, optional
         The test case; omit it for the baseline.
     save : bool, optional
-        Also write the gridded data to "gridded/{case}_{var}_gridded_climo.nc"
-        under the case's climo directory.
+        Allow writing the gridded data to
+        "gridded/{case}_{var}_gridded_climo_YYYY-YYYY.nc" under the case's
+        climo directory.  It is written only when the case (or baseline) also
+        sets 'save_gridded_climo: true' in the config file (default false):
+        nothing in the ADF reads the copy back, and with pre-made climo
+        ('calc_cam_climo: false') that directory is an input folder.
 
     Returns
     -------
@@ -1136,6 +1574,7 @@ def _to_latlon(adf, dset, var, case_name=None, save=False):
         latlon_file = adf.latlon_files["baseline_latlon_file"]
         climo_loc = adf.get_baseline_info("cam_climo_loc", required=True)
         years = (adf.climo_yrs["syear_baseline"], adf.climo_yrs["eyear_baseline"])
+        save_flag = adf.get_baseline_info("save_gridded_climo")
     else:
         case_idx = adf.get_cam_info("cam_case_name", required=True).index(case_name)
         label = case_name
@@ -1144,6 +1583,7 @@ def _to_latlon(adf, dset, var, case_name=None, save=False):
         latlon_file = adf.latlon_files["test_latlon_file"][case_idx]
         climo_loc = adf.get_cam_info("cam_climo_loc", required=True)[case_idx]
         years = (adf.climo_yrs["syears"][case_idx], adf.climo_yrs["eyears"][case_idx])
+        save_flag = (adf.get_cam_info("save_gridded_climo") or [None] * (case_idx + 1))[case_idx]
 
     if not wgt_file:
         # Every variable of the case would fail the same way, so stop here:
@@ -1163,14 +1603,31 @@ def _to_latlon(adf, dset, var, case_name=None, save=False):
     )
     # (grid_to_latlon carries hyam, hybm, P0 and the rest over, which the
     # vertical interpolation needs.)
-
-    if save:
-        gridded_loc = Path(climo_loc) / "gridded"
-        gridded_loc.mkdir(parents=True, exist_ok=True)
-        save_to_nc(
-            gridded,
-            gridded_loc / utils.year_tagged_names(f"{label}_{var}_gridded_climo", *years)[0],
+    if utils.coarser_grid(dset, gridded) == "test":
+        _note_once(
+            ("gridding", label),
+            f"\t    WARNING: The 'weights_file' of '{label}' grids it to a finer "
+            f"lat/lon grid ({len(gridded.lat)}x{len(gridded.lon)}) than its native "
+            "grid, which interpolates it to a resolution it does not have.  A "
+            "map to a grid at least as coarse as the native one is better."
         )
+
+    # A copy for the user to look at, only on request ('save_gridded_climo'):
+    if save and save_flag:
+        gridded_loc = Path(climo_loc) / "gridded"
+        gridded_file = gridded_loc / utils.year_tagged_names(
+            f"{label}_{var}_gridded_climo", *years
+        )[0]
+        try:
+            gridded_loc.mkdir(parents=True, exist_ok=True)
+            save_to_nc(gridded, gridded_file)
+        except OSError as err:
+            # The copy is optional, so a folder that cannot be written to
+            # (pre-made climo in someone else's directory) must not stop the run:
+            print(
+                f"\t    WARNING: Could not save the gridded climo copy {gridded_file}"
+                f" ('save_gridded_climo'): {err}"
+            )
     return gridded
 
 

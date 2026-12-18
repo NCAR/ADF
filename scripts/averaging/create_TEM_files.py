@@ -324,9 +324,9 @@ def tem_pressure(adf, case_name, dstem, lev_name, start_year=None, end_year=None
     """
     field = utils.pressure_field_name(lev_name)
     if case_name is None:
-        ds_pres = adf.data.load_reference_timeseries_dataset(field)
+        ds_pres = adf.data.load_reference_timeseries_dataset(field, apply_scaling=False)
     else:
-        ds_pres = adf.data.load_timeseries_dataset(case_name, field)
+        ds_pres = adf.data.load_timeseries_dataset(case_name, field, apply_scaling=False)
     #End if
     source = f"{field} time series"
     if ds_pres is None or field not in ds_pres:

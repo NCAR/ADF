@@ -851,6 +851,42 @@ def colormap_object(cmap):
     return cmap
 
 
+def _pct_norm_and_cmap(levels, cmap):
+    """
+    Return the percent-difference panel's norm, and the colormap to use with it.
+
+    Parameters
+    ----------
+    levels : sequence of float
+        the panel's contour levels
+    cmap : str or matplotlib.colors.Colormap
+        the panel's colormap, or the name of one
+
+    Returns
+    -------
+    tuple
+        a ``BoundaryNorm`` that maps the levels onto the colormap's own
+        colors, and the colormap
+
+    Notes
+    -----
+    The norm must use the colormap's number of colors: with a fixed 256, a
+    colormap with fewer (an NCL ``.rgb`` table of 100 colors or fewer, or a
+    matplotlib one like ``tab20``) drew nearly every bin in its last color.
+    A colormap with fewer colors than there are bins is spread over 256
+    colors first, since ``BoundaryNorm`` cannot share colors between bins.
+    """
+    cmap_obj = colormap_object(cmap)
+    if cmap_obj.N < len(levels) - 1:
+        colors = cmap_obj(np.linspace(0, 1, cmap_obj.N))
+        cmap_obj = mpl.colors.LinearSegmentedColormap.from_list(
+            cmap_obj.name, colors, N=256
+        )
+        cmap = cmap_obj
+    # End if
+    return mpl.colors.BoundaryNorm(levels, cmap_obj.N), cmap
+
+
 class _NoDebugLog:
     """Stand-in for the ADF object when a caller does not pass one."""
 
@@ -1088,7 +1124,7 @@ def prep_contour_plot(adata, bdata, diffdata, pctdata, **kwargs):
             75,
             100,
         ]
-    norm_pctdiff = mpl.colors.BoundaryNorm(levels_pctdiff, 256)
+    norm_pctdiff, cmap_pctdiff = _pct_norm_and_cmap(levels_pctdiff, cmap_pctdiff)
 
     vmin, vmax = levels_pctdiff[0], levels_pctdiff[-1]
     extend_pctdiff = "neither"

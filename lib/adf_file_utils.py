@@ -2,9 +2,9 @@
 Time series file discovery helpers.
 
 Kept apart from adf_utils so they can be unit tested without the scientific
-stack: the ADF unit test workflow installs only PyYAML and pytest, so anything
-that imports xarray/geocat at module level cannot be exercised in CI.  This
-module imports nothing but os and pathlib.
+stack, e.g. in a quick local pytest run with only PyYAML and pytest installed,
+where anything that imports xarray/geocat at module level would be skipped.
+This module imports nothing but os and pathlib.
 
 Functions
 ---------
@@ -261,7 +261,64 @@ def find_ts_files(ts_loc, pattern, recursive=True):
     if found or not recursive:
         return found
     # End if
-    return sorted(ts_loc.rglob(pattern))
+    # The ADF's "gridded" copies of native-grid time series sit in a
+    # sub-directory; whether to read them is the caller's decision
+    # (AdfData.timeseries_dir), so the recursive search never picks them up:
+    return sorted(
+        fil
+        for fil in ts_loc.rglob(pattern)
+        if "gridded" not in fil.relative_to(ts_loc).parts[:-1]
+    )
+
+
+def newer_inputs(output_file, input_files):
+    """
+    The input files modified after ``output_file`` was written.
+
+    An ADF output (a climatology, a regridded file) is reused on a later run
+    when it already exists.  That is only right if nothing it was made from has
+    changed since: a time series made again (with other weights, say) leaves
+    the climatology made from the old one behind, and the plots and tables
+    would then disagree.
+
+    Parameters
+    ----------
+    output_file : str or Path
+        An existing output file.
+    input_files : iterable of str or Path
+        The files it was made from.  Missing ones are ignored.
+
+    Returns
+    -------
+    list of Path
+        The inputs newer than ``output_file``; empty when it is up to date.
+    """
+    made = Path(output_file).stat().st_mtime
+    return [
+        Path(fil)
+        for fil in input_files or []
+        if Path(fil).is_file() and Path(fil).stat().st_mtime > made
+    ]
+
+
+def stale_note(input_files):
+    """
+    Name the newer inputs found by :func:`newer_inputs` for a message.
+
+    Parameters
+    ----------
+    input_files : list of Path
+        A non-empty list of input files.
+
+    Returns
+    -------
+    str
+        The first file's name, and how many more there are.
+    """
+    note = Path(input_files[0]).name
+    if len(input_files) > 1:
+        note += f" and {len(input_files) - 1} more"
+    return note
 
 
 def select_ts_files(fils, syr, eyr):  # pylint: disable=too-many-return-statements

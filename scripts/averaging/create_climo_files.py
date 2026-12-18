@@ -85,10 +85,17 @@ def find_ts_for_variable(adf, case_name, var, hist_strs, is_baseline):
     """
 
     def search(hist_str):
-        """Look for the variable in one stream, or in none if hist_str is None."""
+        """Look for the variable in one stream, or in none if hist_str is None.
+
+        A native-grid case's climatology is made from its native time series
+        (``skip_gridded_copy=True``), not from the gridded copies made for the lat/lon
+        plots: the regridding step grids the climatology, and the native one
+        is what the tables and plot headers average with the model's own
+        cell areas.
+        """
         if is_baseline:
-            return adf.data.get_ref_timeseries_file(var, hist_str=hist_str)
-        return adf.data.get_timeseries_file(case_name, var, hist_str=hist_str)
+            return adf.data.get_ref_timeseries_file(var, hist_str=hist_str, skip_gridded_copy=True)
+        return adf.data.get_timeseries_file(case_name, var, hist_str=hist_str, skip_gridded_copy=True)
 
     # End def
 
@@ -109,6 +116,39 @@ def find_ts_for_variable(adf, case_name, var, hist_strs, is_baseline):
 ##############
 #Main function
 ##############
+
+def climo_out_of_date(climo_file, ts_files):
+    """Why an existing climo file no longer matches its time series, or None.
+
+    A climo file is out of date when any of the time series it would be made
+    from now is newer than it (made again since), or when it records other
+    time series files than those (e.g. a native-grid case now read from its
+    native files instead of an outdated "gridded" copy, or the other way round).
+
+    Parameters
+    ----------
+    climo_file : pathlib.Path
+        The existing climo file.
+    ts_files : list
+        The time series files it would be made from now.
+
+    Returns
+    -------
+    str or None
+        A short reason, or ``None`` when the file can be reused.
+    """
+    newer = utils.newer_inputs(climo_file, ts_files)
+    if newer:
+        return f"is older than its time series ({utils.stale_note(newer)})"
+    with xr.open_dataset(climo_file, decode_times=False) as climo_ds:
+        recorded = climo_ds.attrs.get("time_series_files")
+    # Files from before this was recorded are left alone:
+    if recorded is not None:
+        wanted = ", ".join(str(f) for f in ts_files)
+        if recorded != wanted:
+            return f"was made from other time series files ({recorded})"
+    return None
+
 
 def create_climo_files(adf, clobber=False, search=None):  # pylint: disable=unused-argument
     """
@@ -222,9 +262,12 @@ def create_climo_files(adf, clobber=False, search=None):  # pylint: disable=unus
         #Notify user of model case being processed:
         print(f"\n\t Calculating climatologies for case '{case_name}' :")
 
-        is_baseline = False
-        if (not adf.get_basic_info("compare_obs")) and (case_name == baseline_name):
-            is_baseline = True
+        # The baseline is the last entry, appended above.  Tell it apart by its
+        # position, not its name: a case compared to itself over other years
+        # has the same name as the baseline.
+        is_baseline = (not adf.get_basic_info("compare_obs")) and (
+            case_idx == len(case_names) - 1
+        )
 
         #Create "Path" objects:
         input_location  = Path(input_ts_locs[case_idx])
@@ -290,10 +333,16 @@ def create_climo_files(adf, clobber=False, search=None):  # pylint: disable=unus
                     var_label = f"{var}"
                 output_file = output_location / utils.year_tagged_names(stem, syr, eyr)[0]
                 if (not clobber) and (output_file.is_file()):
-                    msg = f"\t    INFO: '{var_label}' file was found "
-                    msg += "and overwrite is False. Will use existing file."
-                    print(msg)
-                    continue
+                    # Reused only if its time series have not been made again
+                    # since (e.g. gridded with other weights):
+                    problem = climo_out_of_date(output_file, ts_files)
+                    if not problem:
+                        msg = f"\t    INFO: '{var_label}' file was found "
+                        msg += "and overwrite is False. Will use existing file."
+                        print(msg)
+                        continue
+                    print(f"\t    INFO: '{var_label}' climo file {problem}, "
+                          "so it will be made again.")
                 if clobber and output_file.is_file():
                     print(f"\t    INFO: Climo file exists for {var_label}, but clobber is "
                           f"{clobber}, so will OVERWRITE it.")

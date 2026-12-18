@@ -23,16 +23,30 @@ pytest.importorskip("xarray")
 
 sys.path.append(str(Path(__file__).parents[2]))
 
-from adf_dataset import AdfData  # noqa: E402
+from adf_dataset import AdfData  # noqa: E402  # pylint: disable=import-error
 
 CLIMO = ["case_TBOT_climo.nc"]
 BASE_CLIMO = ["base_TBOT_climo.nc"]
 
 
 def _data(
-    unstructured, regrid_fils=(), ref_regrid_fils=(), on_mesh_fils=(), native_file=False
+    unstructured,
+    *,
+    regrid_fils=(),
+    ref_regrid_fils=(),
+    on_mesh_fils=(),
+    native_file=False,
+    case_grid_fils=(),
+    climo_native=True,
+    regrid_step=True,
+    levels=False,
 ):
-    """An AdfData stand-in recording which files (and meshes) the loaders open."""
+    """An AdfData stand-in recording which files (and meshes) the loaders open.
+
+    `native_file` is whether the regridded files are on the native grid,
+    `climo_native` whether the climo files are; `regrid_step` whether the
+    config lists a regridding script; `levels` whether the variable is 3-D.
+    """
     obj = SimpleNamespace(
         adf=SimpleNamespace(
             unstructured_plotting=unstructured,
@@ -43,10 +57,15 @@ def _data(
             },
         ),
         case_names=["case"],
+        ref_case_label="base",
+        ref_labels={},
         get_regrid_file=lambda case, field: list(regrid_fils),
-        get_ref_regrid_file=lambda case, field: list(ref_regrid_fils),
+        get_ref_regrid_file=lambda field: list(ref_regrid_fils),
         get_ref_on_mesh_file=lambda test_case, field: (
             list(on_mesh_fils) if test_case else []
+        ),
+        get_ref_on_case_grid_file=lambda test_case, field: (
+            list(case_grid_fils) if test_case else []
         ),
         get_climo_file=lambda case, field: list(CLIMO),
         get_reference_climo_file=lambda field: list(BASE_CLIMO),
@@ -56,13 +75,22 @@ def _data(
     obj._native_climo_fallback = (
         lambda case, field, fils: AdfData._native_climo_fallback(obj, case, field, fils)
     )
-    obj._reference_files = lambda case, field, kwargs: AdfData._reference_files(
-        obj, case, field, kwargs
+    obj._reference_files = lambda field, kwargs: AdfData._reference_files(
+        obj, field, kwargs
     )
     obj._regrid_files = lambda case, field, kwargs: AdfData._regrid_files(
         obj, case, field, kwargs
     )
-    obj._on_native_dim = lambda fil: native_file
+    obj._on_native_dim = lambda fil: (
+        climo_native if fil in CLIMO + BASE_CLIMO else native_file
+    )
+    obj._has_levels = lambda fil, field: levels
+    obj._regrid_step_configured = lambda: regrid_step
+    obj._warn_once = lambda key, msg: AdfData._warn_once(obj, key, msg)
+    obj._latlon_warning = lambda label, field: AdfData._latlon_warning(
+        obj, label, field
+    )
+    obj._ref_source = lambda field: AdfData._ref_source(obj, field)
 
     def load_dataset(fils, **kwargs):
         obj.opened.append(list(fils))
@@ -77,7 +105,7 @@ def test_native_run_without_regrid_files_reads_the_climo():
     """No regridded files: a native run plots the native climo (test case and baseline)."""
     obj = _data(unstructured=True)
     assert AdfData.load_regrid_dataset(obj, "case", "TBOT") == "ds"
-    assert AdfData.load_reference_regrid_dataset(obj, "base", "TBOT") == "ds"
+    assert AdfData.load_reference_regrid_dataset(obj, "TBOT") == "ds"
     assert obj.opened == [CLIMO, BASE_CLIMO]
 
 
@@ -87,7 +115,7 @@ def test_regrid_files_win_over_the_climo():
         unstructured=True, regrid_fils=["rg.nc"], ref_regrid_fils=["base_rg.nc"]
     )
     AdfData.load_regrid_dataset(obj, "case", "TBOT")
-    AdfData.load_reference_regrid_dataset(obj, "base", "TBOT")
+    AdfData.load_reference_regrid_dataset(obj, "TBOT")
     assert obj.opened == [["rg.nc"], ["base_rg.nc"]]
 
 
@@ -107,7 +135,7 @@ def test_lat_lon_run_does_not_fall_back():
     with pytest.warns(UserWarning, match="Did not find regrid"):
         assert AdfData.load_regrid_dataset(obj, "case", "TBOT") is None
     with pytest.warns(UserWarning, match="Did not find regridded"):
-        assert AdfData.load_reference_regrid_dataset(obj, "base", "TBOT") is None
+        assert AdfData.load_reference_regrid_dataset(obj, "TBOT") is None
     assert obj.opened == []
 
 
@@ -122,7 +150,7 @@ def test_reference_on_the_case_mesh_is_preferred():
         unstructured=True, ref_regrid_fils=["base_rg.nc"], on_mesh_fils=["on_mesh.nc"]
     )
     AdfData.load_reference_regrid_dataset(
-        obj, "base", "TBOT", test_case="case", mesh_file="base_mesh.nc"
+        obj, "TBOT", test_case="case", mesh_file="base_mesh.nc"
     )
     assert obj.opened == [["on_mesh.nc"]]
     assert obj.meshes == ["case_mesh.nc"]
@@ -132,14 +160,12 @@ def test_without_an_on_mesh_file_the_usual_reference_is_read():
     """No on-mesh file (or no test case): the reference regridded file, as before."""
     obj = _data(unstructured=True, ref_regrid_fils=["base_rg.nc"])
     AdfData.load_reference_regrid_dataset(
-        obj, "base", "TBOT", test_case="case", mesh_file="base_mesh.nc"
+        obj, "TBOT", test_case="case", mesh_file="base_mesh.nc"
     )
     obj2 = _data(
         unstructured=True, ref_regrid_fils=["base_rg.nc"], on_mesh_fils=["on_mesh.nc"]
     )
-    AdfData.load_reference_regrid_dataset(
-        obj2, "base", "TBOT", mesh_file="base_mesh.nc"
-    )
+    AdfData.load_reference_regrid_dataset(obj2, "TBOT", mesh_file="base_mesh.nc")
     assert obj.opened == obj2.opened == [["base_rg.nc"]]
     assert obj.meshes == obj2.meshes == ["base_mesh.nc"]
 
@@ -149,7 +175,7 @@ def test_lat_lon_run_ignores_on_mesh_files():
     obj = _data(
         unstructured=False, ref_regrid_fils=["base_rg.nc"], on_mesh_fils=["on_mesh.nc"]
     )
-    AdfData.load_reference_regrid_dataset(obj, "base", "TBOT", test_case="case")
+    AdfData.load_reference_regrid_dataset(obj, "TBOT", test_case="case")
     assert obj.opened == [["base_rg.nc"]]
 
 
@@ -169,3 +195,91 @@ def test_lat_lon_regrid_file_keeps_no_mesh():
     obj = _data(unstructured=True, regrid_fils=["rg.nc"], native_file=False)
     AdfData.load_regrid_dataset(obj, "case", "TBOT", mesh_file=None)
     assert obj.meshes == [None]
+
+
+def test_reference_on_a_coarser_case_grid_is_preferred():
+    """A case on a coarser grid reads the reference put onto its own grid.
+
+    Fields are compared on the coarser grid of the two, so for such a case the
+    regridding stage writes the reference onto the case's grid.
+    """
+    obj = _data(
+        unstructured=False,
+        ref_regrid_fils=["base_rg.nc"],
+        case_grid_fils=["on_grid.nc"],
+    )
+    AdfData.load_reference_regrid_dataset(obj, "TBOT", test_case="case")
+    assert obj.opened == [["on_grid.nc"]]
+    assert obj.meshes == [None]
+
+
+def test_case_grid_file_needs_the_test_case():
+    """Without a test case the shared reference file is read, as before."""
+    obj = _data(
+        unstructured=False,
+        ref_regrid_fils=["base_rg.nc"],
+        case_grid_fils=["on_grid.nc"],
+    )
+    AdfData.load_reference_regrid_dataset(obj, "TBOT")
+    assert obj.opened == [["base_rg.nc"]]
+
+
+def test_lat_lon_climo_is_not_handed_to_native_plots():
+    """A lat/lon side has to be put onto the mesh first; its climo is not used.
+
+    Passed on, it was opened as if it were on the mesh, and the run warned that
+    'mesh_file' was missing -- not the real reason.  With a regridding script
+    configured, the regridding stage is the one that should have made a file,
+    so nothing more is said here.
+    """
+    obj = _data(unstructured=True, climo_native=False)
+    with pytest.warns(UserWarning, match="Did not find regrid"):
+        assert AdfData.load_regrid_dataset(obj, "case", "TBOT") is None
+    assert obj.opened == []
+
+
+def test_without_a_regrid_step_a_lat_lon_side_is_named_once():
+    """No regridding script: the warning says why, once per variable and side."""
+    obj = _data(unstructured=True, climo_native=False, regrid_step=False)
+    with pytest.warns(UserWarning) as record:
+        AdfData.load_regrid_dataset(obj, "case", "TBOT")
+        AdfData.load_regrid_dataset(obj, "case", "TBOT")
+    named = [str(w.message) for w in record if "lat/lon grid" in str(w.message)]
+    assert len(named) == 1 and "regridding_scripts" in named[0]
+
+
+def test_without_a_regrid_step_3d_fields_warn_about_pressure_levels():
+    """A native 3-D field is still plotted, with one warning about its levels."""
+    obj = _data(unstructured=True, regrid_step=False, levels=True)
+    with pytest.warns(UserWarning, match="pressure") as record:
+        assert AdfData.load_regrid_dataset(obj, "case", "T") == "ds"
+        assert AdfData.load_reference_regrid_dataset(obj, "T") == "ds"
+    assert sum("pressure" in str(w.message) for w in record) == 1
+
+
+def test_with_a_regrid_step_no_regrid_step_warning():
+    """With a regridding script configured, a 3-D native climo gets no such warning."""
+    obj = _data(unstructured=True, levels=True)
+    AdfData.load_regrid_dataset(obj, "case", "T")
+    assert obj.opened == [CLIMO]
+
+
+def test_lat_lon_reference_is_not_opened_on_the_mesh():
+    """Observations asked for on the mesh, with no copy on it: no file, one warning.
+
+    The obs file was opened as if it were on the mesh, which failed with a
+    warning that 'mesh_file' was missing.
+    """
+    obj = _data(unstructured=True, ref_regrid_fils=["obs.nc"], regrid_step=False)
+    obj.ref_labels = {"TBOT": "ERA5"}
+    with pytest.warns(UserWarning) as record:
+        assert (
+            AdfData.load_reference_regrid_dataset(
+                obj, "TBOT", unstructured_plotting=True, mesh_file=None
+            )
+            is None
+        )
+    assert obj.opened == []
+    assert any(
+        "'ERA5' data for 'TBOT' is on a lat/lon grid" in str(w.message) for w in record
+    )

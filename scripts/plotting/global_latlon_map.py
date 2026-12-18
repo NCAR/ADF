@@ -66,6 +66,10 @@ def global_latlon_map(adfobj):
         Communicates information to the website generator
     adfobj.compare_obs
         Logical to determine if comparing to observations
+    adfobj.data.header_stats
+        the test and reference panels' Mean/Max/Min, over the cells both
+        fields cover, and from the native grid for a native case drawn on
+        lat/lon (:meth:`AdfData.native_header_field`)
 
         
     The `plotting_functions` module is needed for:
@@ -129,6 +133,7 @@ def process_variable(adfobj, var, seasons, pres_levs, plot_type, redo_plot, unst
 
     # Load reference data
     #odata = load_reference_data(adfobj, var)
+    vres_in = dict(vres)
     odata, vres = load_reference_data(adfobj, var, vres)
     if odata is None:
         print(f"[global_latlon_map][process_variable] finds no reference data.")
@@ -136,17 +141,27 @@ def process_variable(adfobj, var, seasons, pres_levs, plot_type, redo_plot, unst
 
     #Loop over model cases:
     for case_idx, case_name in enumerate(adfobj.data.case_names):
-        process_case(adfobj, case_name, case_idx, var, odata, 
+        codata, cvres = odata, vres
+        if adfobj.data.get_ref_on_case_grid_file(case_name, var):
+            # This case is on a coarser grid than the reference, so the
+            # regridding step put the reference onto the case's grid:
+            codata, cvres = load_reference_data(
+                adfobj, var, dict(vres_in), test_case=case_name
+            )
+            if codata is None:
+                continue
+        process_case(adfobj, case_name, case_idx, var, codata,
                     seasons, pres_levs, plot_type, redo_plot,
-                    vres, web_category)
+                    cvres, web_category)
 
 
 
 def load_reference_data(adfobj, var, vres, test_case=None):
     """Load and validate reference data.
 
-    With 'unstructured_plotting', `test_case` asks for the reference on that
-    case's mesh (see AdfData._reference_files).
+    `test_case` asks for the reference as that case sees it: on its mesh with
+    'unstructured_plotting', or on its grid when that is coarser than the
+    reference's (see AdfData._reference_files).
     """
     if not adfobj.compare_obs:
         base_name = adfobj.data.ref_case_label
@@ -162,10 +177,10 @@ def load_reference_data(adfobj, var, vres, test_case=None):
         vres["mesh_file"] = adfobj.mesh_files["baseline_mesh_file"]
         unstruct_base = True
         odataset = adfobj.data.load_reference_regrid_dataset(
-            base_name, var, test_case=test_case, **vres
+            var, test_case=test_case, **vres
         )
         odata = adfobj.data.load_reference_regrid_da(
-            base_name, var, test_case=test_case, **vres
+            var, test_case=test_case, **vres
         )
         if (odataset is None) or (odata is None):
             # e.g. a reference (obs or a lat/lon case) not on the test case's
@@ -181,7 +196,8 @@ def load_reference_data(adfobj, var, vres, test_case=None):
         vres["wgt_base"] = wgt_base
         vres["unstruct_base"] = unstruct_base
     else:
-        odata = adfobj.data.load_reference_regrid_da(base_name, var)
+        # A `test_case` on a coarser grid gets the reference on its grid:
+        odata = adfobj.data.load_reference_regrid_da(var, test_case=test_case)
         if odata is None:
             print(f"\t    WARNING: No reference data found for {var}")
             return None, None
@@ -254,6 +270,11 @@ def process_case(adfobj, case_name, case_idx, var, odata, seasons,
             print(f"\t    WARNING: 3D variable found but no pressure levels specified")
             return
 
+    # Log the grid the panels are compared on, and how each side got onto it:
+    adfobj.data.log_regrid_note(
+        "global_latlon_map", case_name, var,
+        unstructured_plotting=vres["unstructured_plotting"],
+    )
     process_plots(adfobj, mdata, odata, case_name, case_idx,
                  var, seasons, pres_levs, plot_loc, plot_type,
                  redo_plot, vres, web_category, has_dims)
@@ -452,6 +473,19 @@ def check_existing_plots(adfobj, var, plot_loc, plot_type, case_name,
     return doplot
 
 
+def _panel_stats(adfobj, case_name, var, season, mseason, oseason, vres, lev=None):
+    """Header numbers for the test and reference panels of a lat/lon map.
+
+    Over the cells where both fields have data, and from the native grid for a
+    native case gridded to lat/lon (see :meth:`AdfData.header_stats`).  None
+    for native-grid plots ('unstructured_plotting'), which already weight by
+    the cells' areas on the mesh.
+    """
+    if vres.get("unstructured_plotting"):
+        return None
+    return adfobj.data.header_stats(case_name, var, season, mseason, oseason, lev=lev)
+
+
 def process_2d_plots(adfobj, mdata, odata, case_name, case_nickname,
                     var, seasons, plot_loc, plot_type, doplot,
                     mseasons, oseasons, dseasons, pseasons,
@@ -468,12 +502,12 @@ def process_2d_plots(adfobj, mdata, odata, case_name, case_nickname,
         # Calculate seasonal means and differences
         mseason, oseason = process_seasonal_data(mdata, odata, s)
         dseason = utils.array_diff(mseason, oseason)
-        # Land: blank where the baseline is ~zero (e.g. no snow or vegetation)
-        rel_tol = 1e-6 if adfobj.model_component == "lnd" else None
-        pseason = utils.array_diff(mseason, oseason, percent=True, rel_tol=rel_tol)
+        # Blank where the baseline is ~zero (see utils.pct_change):
+        pseason = utils.array_diff(mseason, oseason, percent=True)
 
         vres["season"] = s
         vres["var"] = var
+        vres["panel_stats"] = _panel_stats(adfobj, case_name, var, s, mseason, oseason, vres)
 
         # Generate plot
         pf.plot_map_and_save(adfobj, plot_name, case_nickname, adfobj.data.ref_nickname,
@@ -517,8 +551,10 @@ def process_3d_plots(adfobj, mdata, odata, case_name, case_nickname,
             vres["season"] = s
             vres["var"] = var
             vres['lev'] = int(pres)
-
-            vres['lev'] = int(pres)
+            vres["panel_stats"] = _panel_stats(
+                adfobj, case_name, var, s, mseason.sel(lev=pres), oseason.sel(lev=pres),
+                vres, lev=pres,
+            )
 
             # Generate plot
             pf.plot_map_and_save(adfobj, plot_name, case_nickname, adfobj.data.ref_nickname,

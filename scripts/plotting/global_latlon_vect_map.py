@@ -187,15 +187,16 @@ def process_vector_pair(adfobj, var, seasons, pres_levs, plot_type, redo_plot,
     names = _reference_names(adfobj, var, var_pair)
     if names is None:
         return var, var_pair
-    base_name, pair_base_name, data_var, data_src = names
+    base_name, _, data_var, data_src = names
 
     kwargs = {"unstructured_plotting": True} if unstruct_plotting else {}
 
     if not unstruct_plotting:
-        ref = _load_reference(adfobj, base_name, pair_base_name, var,
+        ref = _load_reference(adfobj, base_name, var,
                               var_pair, data_var, kwargs, False)
         if ref is None:
             return var, var_pair
+        shared_ref = ref
 
     #Loop over model cases:
     for case_idx, case_name in enumerate(case_names):
@@ -203,11 +204,21 @@ def process_vector_pair(adfobj, var, seasons, pres_levs, plot_type, redo_plot,
             # On the mesh, each case is compared with the reference on its
             # own mesh (a lat/lon reference is put there by the regridding
             # step; see AdfData._reference_files):
-            ref = _load_reference(adfobj, base_name, pair_base_name, var,
+            ref = _load_reference(adfobj, base_name, var,
                                   var_pair, data_var, kwargs, True,
                                   test_case=case_name)
             if ref is None:
                 continue
+        elif adfobj.data.get_ref_on_case_grid_file(case_name, var):
+            # This case is on a coarser grid than the reference, so the
+            # regridding step put the reference onto the case's grid:
+            ref = _load_reference(adfobj, base_name, var,
+                                  var_pair, data_var, kwargs, False,
+                                  test_case=case_name)
+            if ref is None:
+                continue
+        else:
+            ref = shared_ref
         uodata, vodata, wgt_base, _ = ref
 
         case = _load_case(adfobj, case_idx, case_name, var, var_pair, data_var,
@@ -259,7 +270,7 @@ def _reference_names(adfobj, var, var_pair):
     )
 
 
-def _load_reference(adfobj, base_name, pair_base_name, var, var_pair, data_var,
+def _load_reference(adfobj, base_name, var, var_pair, data_var,
                     kwargs, unstruct_plotting, test_case=None):
     """Load the reference U and V components, or return None (with a warning).
 
@@ -272,9 +283,9 @@ def _load_reference(adfobj, base_name, pair_base_name, var, var_pair, data_var,
     if unstruct_plotting:
         kwargs["mesh_file"] = adfobj.mesh_files["baseline_mesh_file"]
         kwargs["test_case"] = test_case
-        uodata = adfobj.data.load_reference_regrid_da(base_name, var, **kwargs)
-        vodata = adfobj.data.load_reference_regrid_da(pair_base_name, var_pair, **kwargs)
-        odataset = adfobj.data.load_reference_regrid_dataset(base_name, var, **kwargs)
+        uodata = adfobj.data.load_reference_regrid_da(var, **kwargs)
+        vodata = adfobj.data.load_reference_regrid_da(var_pair, **kwargs)
+        odataset = adfobj.data.load_reference_regrid_dataset(var, **kwargs)
         if (odataset is None) or (uodata is None) or (vodata is None):
             # e.g. a reference on another mesh, which the regridding step skips:
             dmsg = f"\t    WARNING: No native-grid reference data for {base_name} for variable `{data_var[0]}`/`{data_var[1]}`, global lat/lon vect plotting skipped."
@@ -285,8 +296,10 @@ def _load_reference(adfobj, base_name, pair_base_name, var, var_pair, data_var,
         # Cell weights (area; area * landfrac for land), as global_latlon_map:
         wgt_base = utils.cell_weights(odataset, adfobj.model_component)
     else:
-        uodata = adfobj.data.load_reference_regrid_da(base_name, var, **kwargs)
-        vodata = adfobj.data.load_reference_regrid_da(pair_base_name, var_pair, **kwargs)
+        # A `test_case` on a coarser grid gets the reference on its grid:
+        kwargs["test_case"] = test_case
+        uodata = adfobj.data.load_reference_regrid_da(var, **kwargs)
+        vodata = adfobj.data.load_reference_regrid_da(var_pair, **kwargs)
         if (uodata is None) or (vodata is None):
             dmsg = f"\t    WARNING: No regridded baseline file for {base_name} for variable `{data_var[0]}`/`{data_var[1]}`, global lat/lon vect plotting skipped."
             adfobj.debug_log(dmsg)
@@ -432,8 +445,7 @@ def process_plots(adfobj, umdata, vmdata, uodata, vodata, case_name, case_idx,
             udseason = umseason - uoseason
             vdseason = vmseason - voseason
             # percent difference of the zonal component:
-            upseason = (umseason - uoseason) / np.abs(uoseason) * 100.0
-            upseason = upseason.where(np.isfinite(upseason), np.nan)
+            upseason = utils.pct_change(umseason, uoseason)
 
             vres["season"] = s
             # pass in casenames
@@ -446,6 +458,12 @@ def process_plots(adfobj, umdata, vmdata, uodata, vodata, case_name, case_idx,
             # currently knows how to handle:
             #   colormap, contour_levels, diff_colormap, diff_contour_levels, tiString, tiFontSize, mpl
             #   *Any other entries will be ignored.
+            # Log the grid the panels are compared on, and how each side got onto
+            # it (from the zonal component's files; the pair is regridded alike):
+            adfobj.data.log_regrid_note(
+                "global_latlon_vect_map", case_name, umdata.name,
+                unstructured_plotting=vres["unstructured_plotting"],
+            )
             pf.plot_map_and_save(adfobj, plot_name, case_nickname, base_nickname,
                                  case_yrs, base_yrs,
                                  umseason, uoseason, udseason, upseason,
