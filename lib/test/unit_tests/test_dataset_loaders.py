@@ -22,6 +22,7 @@ xr = pytest.importorskip("xarray")
 sys.path.append(str(Path(__file__).parents[2]))
 
 from adf_dataset import AdfData  # noqa: E402  # pylint: disable=import-error
+from mesh_fakes import mesh_settings  # noqa: E402  # pylint: disable=import-error
 
 CASE = "test_case"
 BASE = "base_case"
@@ -117,7 +118,7 @@ def _data(tmp_path, compare_obs=False):
             "eyear_baseline": 1,
         },
         native_grid={},
-        unstructured_plotting=False,
+        **mesh_settings({}, {}),
         debug_log=lambda msg: None,
     )
     data = AdfData.__new__(AdfData)

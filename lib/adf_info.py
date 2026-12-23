@@ -160,6 +160,43 @@ def _first_ts_file(ts_loc, case_name):
     return fils[0] if fils else None
 
 
+def mesh_requests(default, case_names, case_flags, base_name=None, base_flag=None):
+    """Each case's 'unstructured_plotting' setting, from the config file.
+
+    A test case or baseline that sets 'unstructured_plotting' in its own
+    section ('diag_cam_climo' or 'diag_cam_baseline_climo') uses that; one
+    that does not takes the value in 'diag_basic_info' (default false).
+
+    Parameters
+    ----------
+    default : bool or None
+        'unstructured_plotting' from 'diag_basic_info'.
+    case_names : list of str
+        The test cases.
+    case_flags : list or None
+        'unstructured_plotting' from 'diag_cam_climo', one entry per test case
+        (None for a case that does not set it), or None when no case does.
+    base_name : str, optional
+        The baseline's name; None when comparing to observations.
+    base_flag : bool or None, optional
+        'unstructured_plotting' from 'diag_cam_baseline_climo'.
+
+    Returns
+    -------
+    dict
+        Case (and baseline) name -> bool.
+    """
+    default = bool(default)
+    case_flags = case_flags or [None] * len(case_names)
+    requested = {
+        name: default if flag is None else bool(flag)
+        for name, flag in zip(case_names, case_flags)
+    }
+    if base_name is not None:
+        requested[base_name] = default if base_flag is None else bool(base_flag)
+    return requested
+
+
 def _on_native_grid(fil):
     """Whether the model output in `fil` is on a native (unstructured) grid.
 
@@ -748,14 +785,31 @@ class AdfInfo(AdfConfig):
         # Plot directory:
         plot_dir = self.get_basic_info("cam_diag_plot_loc", required=True)
 
-        # Unstructured plotting:
-        unstructured_plotting = self.get_basic_info("unstructured_plotting")
-        if not unstructured_plotting:
-            unstructured_plotting = False
-        self.__unstructured_plotting = unstructured_plotting
-
         # Case names:
         case_names = self.get_cam_info("cam_case_name", required=True)
+
+        # Unstructured plotting, per case: each test case and the baseline can
+        # set 'unstructured_plotting' in its own section; one that does not
+        # takes the value in 'diag_basic_info' (default false).  Observations
+        # are never on a native grid, so they have no setting.  The baseline is
+        # keyed by its own name, as AdfData.ref_case_label and the native_grid
+        # keys use it ('data_name' has its years appended by now):
+        self.__base_name = (
+            "Obs"
+            if self.compare_obs
+            else self.get_baseline_info("cam_case_name", required=True)
+        )
+        self.__mesh_requested = mesh_requests(
+            self.get_basic_info("unstructured_plotting"),
+            case_names,
+            self.get_cam_info("unstructured_plotting"),
+            None if self.compare_obs else self.__base_name,
+            (
+                None
+                if self.compare_obs
+                else self.get_baseline_info("unstructured_plotting")
+            ),
+        )
 
         # Start years (not currently required).
         # 'ts_start_year'/'ts_end_year' are accepted as other names for these:
@@ -1051,6 +1105,17 @@ class AdfInfo(AdfConfig):
 
         self.__unstruct_test = unstructs
 
+        # 'unstructured_plotting' only applies to a case on a native grid; a
+        # lat/lon case has no mesh to be plotted on:
+        for name, requested in self.__mesh_requested.items():
+            if requested and not self.__native_grid.get(name, False):
+                print(
+                    f"\t WARNING: '{name}' sets 'unstructured_plotting', but its "
+                    "files are on a lat/lon grid, so it is plotted on that grid."
+                )
+            # End if
+        # End for
+
         # All cases (and the baseline, if a model case) must be the same
         # model component, which sets how the diagnostics are run (atm or lnd):
         all_comps = set(case_comps)
@@ -1229,8 +1294,45 @@ class AdfInfo(AdfConfig):
     # Create property needed to return "unstructured_plotting" to user:
     @property
     def unstructured_plotting(self):
-        """Return the "unstructured_plotting" logical to the user if requested."""
-        return self.__unstructured_plotting
+        """Whether any case (test or baseline) is plotted on its native mesh.
+
+        'unstructured_plotting' is set per case (see :meth:`plot_on_mesh`);
+        this is True when at least one case uses it, for code that only needs
+        to know whether native-mesh plotting happens in this run at all.
+        """
+        return any(self.plot_on_mesh(name) for name in self.__mesh_requested)
+
+    def plot_on_mesh(self, case):
+        """Whether `case` (a test case or the baseline) is plotted on its mesh.
+
+        True for a case on a native grid whose 'unstructured_plotting' is set
+        (in its own config section, or else in 'diag_basic_info').  A lat/lon
+        case, observations, or an unknown name give False.
+        """
+        return bool(
+            self.__mesh_requested.get(case, False)
+            and self.__native_grid.get(case, False)
+        )
+
+    def comparison_mesh(self, case):
+        """Which side's mesh test case `case` is compared with the baseline on.
+
+        The mesh wins: when the test case is plotted on its mesh, the
+        comparison is on that mesh (the reference is put onto it); otherwise,
+        when the baseline is plotted on its mesh, on the baseline's mesh (the
+        test case is put onto it).  When neither is, the comparison is on a
+        lat/lon grid (the coarser one, see adf_utils.coarser_grid).
+
+        Returns
+        -------
+        str or None
+            "test", "baseline", or None for a lat/lon comparison.
+        """
+        if self.plot_on_mesh(case):
+            return "test"
+        if not self.compare_obs and self.plot_on_mesh(self.__base_name):
+            return "baseline"
+        return None
 
     # Create property needed to return the test case and baseline mesh files to user:
     @property

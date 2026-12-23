@@ -94,14 +94,9 @@ def polar_map(adfobj):
     #all generated plots and tables for each case:
     plot_locations = adfobj.plot_location
     
+    # 'unstructured_plotting' is decided per case, below (see
+    # AdfInfo.comparison_mesh):
     kwargs = {}
-
-    # Check for unstructured
-    unstruct_plotting = adfobj.unstructured_plotting
-    if unstruct_plotting:
-        kwargs["unstructured_plotting"] = unstruct_plotting
-    else:
-        unstructured=False
 
     #CAM simulation variables (this is always assumed to be a list):
     case_names = adfobj.get_cam_info("cam_case_name", required=True)
@@ -257,40 +252,19 @@ def polar_map(adfobj):
                                                   season=s, plot_type=hemi_type)
                         else:
                             all_plots_exist = False
-                    if unstruct_plotting:
-                        if case_name == base_name:
-                            info["mesh_file"] = adfobj.mesh_files["baseline_mesh_file"]
-                        else:
-                            info["mesh_file"] = adfobj.mesh_files["test_mesh_file"][case_idx]
 
         if all_plots_exist:
             print(f"\t    Skipping {var} - all plots already exist")
             continue
 
-        if unstruct_plotting:
-            kwargs["mesh_file"] = adfobj.mesh_files["baseline_mesh_file"]
-            unstruct_base = True
-
-        if unstruct_plotting:
-            # On the mesh, each case is compared with the reference on its own
-            # mesh (a lat/lon reference is put there by the regridding step;
-            # see AdfData._reference_files), so it is loaded with the case:
-            ref_by_case = {}
-        else:
-            odataset = adfobj.data.load_reference_regrid_dataset(var, **kwargs)
-            odata = adfobj.data.load_reference_regrid_da(var, **kwargs)
-            if odataset is None or odata is None:
-                print(f"\t    WARNING: No reference data found for {var}")
-                continue
-            # e.g. an obs file whose variable is on its own dimensions (MODIS
-            # albedo on lsmlat/lsmlon), as global_latlon_map checks:
-            if not all(utils.validate_dims(odata, ["lat", "lon"]).values()):
-                print(f"\t    WARNING: Reference data for {var} missing lat/lon dimensions, polar map plotting skipped.")
-                continue
-            shared_odata = odata
-            # A case on a coarser grid than the reference gets the reference
-            # on its own grid, loaded with the case:
-            ref_by_case = {}
+        # A case compared on a mesh ('unstructured_plotting' set for it or the
+        # baseline; the mesh wins) gets the reference on that mesh, and a case
+        # on a coarser grid than the reference gets the reference on its own
+        # grid (see AdfData._reference_files), each loaded with the case.  The
+        # other cases share the lat/lon reference, loaded the first time one
+        # needs it:
+        ref_by_case = {}
+        shared_odata = None
 
         # Process each case
         for plot in plot_info:
@@ -303,16 +277,17 @@ def polar_map(adfobj):
             vres['hemi'] = plot['hemi']
             plot_loc = Path(plot_locations[case_idx])
 
-            if unstruct_plotting:
-                vres["mesh_file"] = info["mesh_file"]
+            on_mesh = adfobj.comparison_mesh(case_name) is not None
+            unstructured = on_mesh
 
             # Ensure plot directory exists
             plot_loc.mkdir(parents=True, exist_ok=True)
 
             # Load and validate model data (units transformation included in load_regrid_da)
-            if unstruct_plotting:
+            if on_mesh:
+                mkw = dict(kwargs, unstructured_plotting=True)
                 if case_name not in ref_by_case:
-                    rkw = dict(kwargs, test_case=case_name,
+                    rkw = dict(mkw, test_case=case_name,
                                mesh_file=adfobj.mesh_files["baseline_mesh_file"])
                     odataset = adfobj.data.load_reference_regrid_dataset(var, **rkw)
                     odata = adfobj.data.load_reference_regrid_da(var, **rkw)
@@ -323,13 +298,9 @@ def polar_map(adfobj):
                     continue
                 # Reference weights, checked against the case's below:
                 odata, wgt_base = ref_by_case[case_name]
-                kwargs["mesh_file"] = adfobj.mesh_files["test_mesh_file"][case_idx]
-                #mdata = adfobj.data.load_climo_da(case_name, var, **kwargs)
-                mdata = adfobj.data.load_regrid_da(case_name, var, **kwargs)
-
-                unstruct_case = True
-                #mdataset = adfobj.data.load_climo_dataset(case_name, var, **kwargs)
-                mdataset = adfobj.data.load_regrid_dataset(case_name, var, **kwargs)
+                mkw["mesh_file"] = adfobj.mesh_files["test_mesh_file"][case_idx]
+                mdata = adfobj.data.load_regrid_da(case_name, var, **mkw)
+                mdataset = adfobj.data.load_regrid_dataset(case_name, var, **mkw)
                 if (mdataset is None) or (mdata is None):
                     # e.g. no regridded file: the regridding step skips a native
                     # case whose reference is not on the same native grid.
@@ -341,6 +312,21 @@ def polar_map(adfobj):
                 # lat/lon case was put onto it):
                 wgt = utils.cell_weights(mdataset, adfobj.model_component)
             else:
+                if shared_odata is None:
+                    odataset = adfobj.data.load_reference_regrid_dataset(var, **kwargs)
+                    odata = adfobj.data.load_reference_regrid_da(var, **kwargs)
+                    if odataset is None or odata is None:
+                        print(f"\t    WARNING: No reference data found for {var}")
+                        shared_odata = False
+                    # e.g. an obs file whose variable is on its own dimensions (MODIS
+                    # albedo on lsmlat/lsmlon), as global_latlon_map checks:
+                    elif not all(utils.validate_dims(odata, ["lat", "lon"]).values()):
+                        print(f"\t    WARNING: Reference data for {var} missing lat/lon dimensions, polar map plotting skipped.")
+                        shared_odata = False
+                    else:
+                        shared_odata = odata
+                if shared_odata is False:
+                    continue
                 odata = shared_odata
                 if adfobj.data.get_ref_on_case_grid_file(case_name, var):
                     # This case is on a coarser grid than the reference, so the
@@ -366,26 +352,12 @@ def polar_map(adfobj):
                         print(f"\t    WARNING: skipping polar map for {var} as it has more than lev dimension, but no pressure levels were provided")
                         continue"""
 
-            if unstruct_plotting:
-                has_dims = {}
+            if on_mesh:
                 if len(wgt.n_face) == len(wgt_base.n_face):
                     vres["wgt"] = wgt
-                    has_dims = {}
-                    has_dims['has_lev'] = False
                 else:
                     print("The weights are different between test and baseline. Won't continue, eh.")
                     return
-
-                if (not unstruct_case) and (unstruct_base):
-                    print("Base is unstructured but Test is lat/lon. Can't continue?")
-                    return
-                if (unstruct_case) and (not unstruct_base):
-                    print("Base is lat/lon but Test is unstructured. Can't continue?")
-                    return
-                if (unstruct_case) and (unstruct_base):
-                    unstructured=True
-                if (not unstruct_case) and (not unstruct_base):
-                    unstructured=False
 
             #Skip this variable/case if the regridded climo file doesn't exist:
             if mdata is None:

@@ -164,14 +164,8 @@ def zonal_mean(adfobj):
             vres = {}
         #End if
 
-        unstruct_plotting = adfobj.unstructured_plotting
-        if unstruct_plotting:
-            #config["unstructured_plotting"] = unstruct_plotting
-            unstructured = unstruct_plotting
-        else:
-            unstructured = False
-        #config["unstructured_plotting"] = unstructured
-        vres["unstructured_plotting"] = unstructured
+        # Whether a case is compared on a mesh is decided per case, below:
+        vres["unstructured_plotting"] = False
 
         vres = plot_utils.add_var_name_key_to_vres(adfobj, var, vres)
         vres["plot_type"] = __name__
@@ -189,10 +183,10 @@ def zonal_mean(adfobj):
         vres.pop("wgt_base", None)
         if not has_ref_var:
             pass
-        elif unstructured:
-            # On the mesh, each case is compared with the reference on its own
-            # mesh (a lat/lon reference is put there by the regridding step;
-            # see AdfData._reference_files), so it is loaded with each case.
+        elif all(adfobj.comparison_mesh(c) for c in adfobj.data.case_names):
+            # Every case is compared on a mesh ('unstructured_plotting' set for
+            # it or the baseline; the mesh wins), with the reference on that
+            # mesh (see AdfData._reference_files), loaded with each case.
             pass
         else:
             odata = adfobj.data.load_reference_regrid_da(var)
@@ -209,7 +203,7 @@ def zonal_mean(adfobj):
         if odata is not None:
             has_lat_ref, has_lev_ref = utils.zm_validate_dims(odata)
 
-            if (not unstructured) and (not has_lat_ref):
+            if not has_lat_ref:
                 # check if there is a lat dimension:
                 print(
                     f"\t    WARNING: Variable {var} is missing a lat dimension for '{base_name}', plotting the test case(s) only."
@@ -229,6 +223,10 @@ def zonal_mean(adfobj):
             #Set output plot location:
             plot_loc = Path(plot_locations[case_idx])
 
+            # Compared on a mesh, or on lat/lon:
+            unstructured = adfobj.comparison_mesh(case_name) is not None
+            vres["unstructured_plotting"] = unstructured
+
             # load re-gridded model files:
             if unstructured:
                 if has_ref_var:
@@ -244,6 +242,7 @@ def zonal_mean(adfobj):
                     case_name, var, **vres
                 )
             else:
+                vres.pop("wgt_base", None)
                 odata, has_lat_ref, has_lev_ref = shared_ref
                 if has_ref_var and adfobj.data.get_ref_on_case_grid_file(case_name, var):
                     # This case is on a coarser grid than the reference, so the
@@ -260,7 +259,6 @@ def zonal_mean(adfobj):
                 adfobj.debug_log(dmsg)
                 print(dmsg)
             elif unstructured and ("wgt_base" in vres):
-                unstruct_case = True
                 wgt = mdataset.isel(time=0)[var]
 
                 #Determine dimensions of variable:
@@ -270,19 +268,6 @@ def zonal_mean(adfobj):
                 else:
                     print("The weights are different between test and baseline. Won't continue, eh.")
                     return
-
-                unstruct_base = vres["unstruct_base"]
-                if (not unstruct_case) and (unstruct_base):
-                    print("Base is unstructured but Test is lat/lon. Can't continue?")
-                    return
-                if (unstruct_case) and (not unstruct_base):
-                    print("Base is lat/lon but Test is unstructured. Can't continue?")
-                    return
-                if (unstruct_case) and (unstruct_base):
-                    unstructured = True
-                if (not unstruct_case) and (not unstruct_base):
-                    unstructured = False
-                vres["unstructured_plotting"] = unstructured
             # End if
 
             # determine whether it's 2D or 3D
@@ -422,7 +407,7 @@ def zonal_mean(adfobj):
 
 
 def _mesh_reference(adfobj, base_name, var, vres, test_case):
-    """The reference for `var` on a test case's mesh, for 'unstructured_plotting'.
+    """The reference for `var` on the mesh a test case is compared on.
 
     Returns (odata, has_lat_ref, has_lev_ref); odata is None, with a warning,
     when there is no reference on that mesh.  Sets "wgt_base" and

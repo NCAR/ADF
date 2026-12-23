@@ -69,8 +69,8 @@ For this branch there are (3) ways to run the ADF:
 Each test case and the baseline can start from history, time series or climatology files.
 
 For (1), the config yaml file will be essentially the same, but with a couple of additional arguments:
-  - in `diag_basic_info` set the `unstructured_plotting` argument to `true`
-  - in each native-grid test and baseline section supply the case's ESMF mesh file in the `mesh_file` argument
+  - set `unstructured_plotting: true`, either in `diag_basic_info` (the default for every case) or in the test and baseline sections themselves (`diag_cam_climo`, `diag_cam_baseline_climo`), where a case's own setting wins over the one in `diag_basic_info`
+  - in each native-grid test and baseline section plotted on its mesh, supply the case's ESMF mesh file in the `mesh_file` argument
 
   ESMF mesh files for the standard CESM grids are on glade in `/glade/campaign/cesm/cesmdata/inputdata/share/meshes/`, e.g.
 
@@ -78,11 +78,13 @@ For (1), the config yaml file will be essentially the same, but with a couple of
 
   If one side of the comparison is on a lat/lon grid (a lat/lon baseline, or observations), it is remapped onto the native case's mesh automatically.
 
+  The test and baseline cases do not have to agree. When only one of them is plotted on its mesh, the comparison is on that mesh, and the other side (gridded to lat/lon first, if it is a native case) is put onto it. When both are, the test case's mesh is used. `unstructured_plotting` does nothing for a case whose files are already on a lat/lon grid (ADF prints a warning).
+
   Example yaml file: `config_clm_unstructured_plots.yaml`
 
 For (2), the config yaml file will need some additional arguments:
-  - in `diag_basic_info` set (or leave) `unstructured_plotting: false`
-  - in each native-grid test and baseline section, supply the following arguments:
+  - set (or leave) `unstructured_plotting: false`, in `diag_basic_info` or in the case's own section
+  - in each native-grid test and baseline section gridded this way, supply the following arguments:
 
     Weights file (required), mapping the native grid onto the lat/lon grid:
 

@@ -5,8 +5,8 @@ Provides a Taylor diagram following the AMWG package. Uses spatial information o
 
 This module, for better or worse, provides both the computation and plotting functionality.
 It depends on an ADF instance to obtain the regridded `climo` files.
-With 'unstructured_plotting' those files are on the model's native grid, and the
-statistics are taken there, weighted by the mesh's cell areas.
+For a case compared on a mesh ('unstructured_plotting') those files are on that
+mesh, and the statistics are taken there, weighted by the mesh's cell areas.
 It is designed to have one "reference" case (could be observations) and arbitrary test cases.
 When multiple test cases are provided, they are plotted with different colors.
 
@@ -343,36 +343,24 @@ def _is_ref(adf, casename):
 
 
 def _native_kwargs(adf, casename):
-    """Loader keyword arguments for plotting on the native grid, else empty.
+    """Loader keyword arguments for plotting on a mesh, else empty.
 
-    With 'unstructured_plotting', a native-grid case's regridded files are still
-    on its native grid, and are opened with uxarray against the case's mesh.
+    A case compared on a mesh ('unstructured_plotting' set for it or the
+    baseline; the mesh wins) has regridded files on that mesh, opened with
+    uxarray (see AdfData.mesh_kwargs).
     """
-    if not adf.unstructured_plotting:
-        return {}
-    if not adf.native_grid.get(casename, False):
-        if not _is_ref(adf, casename) and adf.native_grid.get(adf.data.ref_case_label, False):
-            # A lat/lon case compared with a native reference: the regridding
-            # step put it onto the reference's mesh, which the loader picks
-            # (see AdfData._regrid_files).
-            return {"unstructured_plotting": True}
-        return {}
-    if _is_ref(adf, casename):
-        mesh_file = adf.mesh_files["baseline_mesh_file"]
-    else:
-        case_names = adf.get_cam_info("cam_case_name", required=True)
-        mesh_file = adf.mesh_files["test_mesh_file"][case_names.index(casename)]
-    return {"unstructured_plotting": True, "mesh_file": mesh_file}
+    return adf.data.mesh_kwargs(casename)
 
 
 def _ref_on_mesh(adf, casename):
     """Whether `casename` reads its reference from its own mesh.
 
-    With 'unstructured_plotting', the regridding step puts a lat/lon reference
-    (a baseline or observations) onto a native test case's mesh.
+    For a native test case plotted on its mesh, the regridding step puts a
+    lat/lon reference (a baseline, gridded or not, or observations) onto the
+    case's mesh; a baseline plotted on that same mesh is read as it is.
     """
-    return bool(adf.unstructured_plotting and adf.native_grid.get(casename, False)
-                and not adf.native_grid.get(adf.data.ref_case_label, False))
+    return bool(adf.comparison_mesh(casename) == "test"
+                and not adf.plot_on_mesh(adf.data.ref_case_label))
 
 
 def _ref_test_case(adf, casename, variable=None):

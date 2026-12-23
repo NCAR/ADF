@@ -28,6 +28,7 @@ sys.path.append(str(Path(__file__).parents[2]))
 # pylint: disable=import-error,wrong-import-position
 import adf_utils as utils  # noqa: E402
 from adf_dataset import AdfData  # noqa: E402
+from mesh_fakes import mesh_settings  # noqa: E402  # pylint: disable=import-error
 
 # pylint: enable=import-error,wrong-import-position
 
@@ -59,7 +60,11 @@ def _data(settings=SETTINGS, unstructured_plotting=False):
     messages = []
     adf = SimpleNamespace(
         native_grid={CASE: True, BASE: True},
-        unstructured_plotting=unstructured_plotting,
+        **mesh_settings(
+            {CASE: unstructured_plotting, BASE: unstructured_plotting},
+            {CASE: True, BASE: True},
+            base=BASE,
+        ),
         ts_yrs={"syears": [1], "eyears": [2], "syear_baseline": 1, "eyear_baseline": 2},
         gridding_settings=lambda case_idx, var, baseline=False: settings,
         debug_log=messages.append,
@@ -218,7 +223,7 @@ def _grid(monkeypatch, ts_dir, settings=SETTINGS):
     monkeypatch.setattr(adf_diag.utils, "coarser_grid", lambda a, b: "same")
     diag = SimpleNamespace(
         native_grid={CASE: True},
-        unstructured_plotting=False,
+        **mesh_settings({CASE: False}, {CASE: True}),
         latlon_wgt_files={"test_wgts_file": [settings[0]]},
         gridding_settings=lambda case_idx, var, baseline=False: settings,
         model_component="atm",

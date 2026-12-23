@@ -87,9 +87,13 @@ diag_basic_info:
     lens2_data_loc: /glade/campaign/cgd/cas/islas/CESM_DATA/LENS2/global_means/annualmeans
 
     #Plot native-grid (unstructured, e.g. ne30pg3) cases on their own mesh with
-    #UXarray, instead of gridding them to lat/lon first.  Each native case then
-    #needs a "mesh_file" (see the case settings below).  If false, or missing,
-    #native cases are gridded to lat/lon with their "weights_file":
+    #UXarray, instead of gridding them to lat/lon first.  This is the default
+    #for every case; a test case or the baseline can set its own
+    #"unstructured_plotting" in its section below, which wins over this one.
+    #A native case plotted on its mesh needs a "mesh_file"; one gridded to
+    #lat/lon needs a "weights_file" (see the case settings below).  If false,
+    #or missing, native cases are gridded to lat/lon.  The setting does
+    #nothing for a case already on a lat/lon grid:
     #unstructured_plotting: false
 
     #When native cases are gridded to lat/lon: write the gridded fields in the
@@ -287,6 +291,13 @@ diag_cam_climo:
     #-----------------
     #ADF finds out from the files whether a case is on a native (unstructured)
     #grid.  Such a case needs one of these, depending on "unstructured_plotting":
+    #
+    #Plot this case on its own mesh (true) or grid it to lat/lon (false).  If
+    #missing, the value in "diag_basic_info" is used.  Give a list for several
+    #test cases.  When a test case and the baseline differ, the comparison is
+    #on the mesh: the test case's mesh if it is plotted on it, else the
+    #baseline's, and the other side is put onto that mesh:
+    #unstructured_plotting: true
     #
     #ESMF mesh file, to plot the case on its own grid ("unstructured_plotting: true"):
     #mesh_file: /glade/campaign/cesm/cesmdata/inputdata/share/meshes/ne30pg3_ESMFmesh_cdf5_c20211018.nc
@@ -489,8 +500,9 @@ diag_cam_baseline_climo:
     cam_ts_loc: /glade/derecho/scratch/${user}/ADF/${diag_cam_baseline_climo.cam_case_name}/ts
 
     #Native-grid baseline: the same settings as for the test case(s) above
-    #("mesh_file", "weights_file", "regrid_method", "latlon_file",
-    #"conservative_weights_file", "save_gridded_climo"):
+    #("unstructured_plotting", "mesh_file", "weights_file", "regrid_method",
+    #"latlon_file", "conservative_weights_file", "save_gridded_climo"):
+    #unstructured_plotting: true
     #mesh_file: /glade/campaign/cesm/cesmdata/inputdata/share/meshes/ne30pg3_ESMFmesh_cdf5_c20211018.nc
     #weights_file: /glade/campaign/cesm/cesmdata/inputdata/cpl/gridmaps/ne30pg3/map_ne30pg3_TO_fv0.9x1.25_aave.240826.nc
     #regrid_method: conservative

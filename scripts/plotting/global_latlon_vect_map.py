@@ -63,8 +63,8 @@ def global_latlon_vect_map(adfobj):
     adfobj.read_config_var
         dict of basic info, `diag_basic_info`
         Then use to check `plot_type`
-    adfobj.unstructured_plotting, adfobj.mesh_files
-        plotting on the native mesh, and its mesh files
+    adfobj.comparison_mesh, adfobj.mesh_files
+        the mesh (if any) each case is compared on, and the mesh files
     adfobj.debug_log
         Issues debug message
     adfobj.add_website_data
@@ -123,12 +123,10 @@ def get_plot_config(adfobj):
         'redo_plot': adfobj.get_basic_info('redo_plot'),
         # Empty when the config sets none (land configs, for one):
         'pres_levs': adfobj.get_basic_info("plot_press_levels") or [],
-        'unstruct_plotting': bool(adfobj.unstructured_plotting),
     }
 
 
-def process_vector_pair(adfobj, var, seasons, pres_levs, plot_type, redo_plot,
-                        unstruct_plotting):
+def process_vector_pair(adfobj, var, seasons, pres_levs, plot_type, redo_plot):
     """Plot the vector pair `var` belongs to, for every test case.
 
     Returns
@@ -141,7 +139,7 @@ def process_vector_pair(adfobj, var, seasons, pres_levs, plot_type, redo_plot,
     if vres is None or "vector_pair" not in vres:
         adfobj.debug_log(f"variable '{var}' not a vector pair")
         return None
-    vres["unstructured_plotting"] = unstruct_plotting
+    vres["unstructured_plotting"] = False  # set per case, below
     vres = plot_utils.add_var_name_key_to_vres(adfobj, var, vres, vector=True)
     adfobj.debug_log(f"global_latlon_vect_map: Found variable defaults for {var}")
     vres["plot_type"] = __name__
@@ -189,36 +187,35 @@ def process_vector_pair(adfobj, var, seasons, pres_levs, plot_type, redo_plot,
         return var, var_pair
     base_name, _, data_var, data_src = names
 
-    kwargs = {"unstructured_plotting": True} if unstruct_plotting else {}
-
-    if not unstruct_plotting:
-        ref = _load_reference(adfobj, base_name, var,
-                              var_pair, data_var, kwargs, False)
-        if ref is None:
-            return var, var_pair
-        shared_ref = ref
+    # The lat/lon reference, shared by the cases compared on lat/lon; loaded
+    # the first time one needs it (False: tried, and missing):
+    shared_ref = None
 
     #Loop over model cases:
     for case_idx, case_name in enumerate(case_names):
+        unstruct_plotting = adfobj.comparison_mesh(case_name) is not None
+        vres["unstructured_plotting"] = unstruct_plotting
+        kwargs = {"unstructured_plotting": True} if unstruct_plotting else {}
         if unstruct_plotting:
-            # On the mesh, each case is compared with the reference on its
-            # own mesh (a lat/lon reference is put there by the regridding
-            # step; see AdfData._reference_files):
+            # Compared on a mesh ('unstructured_plotting' set for this case or
+            # the baseline; the mesh wins): the reference on that mesh (see
+            # AdfData._reference_files):
             ref = _load_reference(adfobj, base_name, var,
                                   var_pair, data_var, kwargs, True,
                                   test_case=case_name)
-            if ref is None:
-                continue
         elif adfobj.data.get_ref_on_case_grid_file(case_name, var):
             # This case is on a coarser grid than the reference, so the
             # regridding step put the reference onto the case's grid:
             ref = _load_reference(adfobj, base_name, var,
                                   var_pair, data_var, kwargs, False,
                                   test_case=case_name)
-            if ref is None:
-                continue
         else:
-            ref = shared_ref
+            if shared_ref is None:
+                shared_ref = _load_reference(adfobj, base_name, var,
+                                             var_pair, data_var, kwargs, False) or False
+            ref = shared_ref or None
+        if ref is None:
+            continue
         uodata, vodata, wgt_base, _ = ref
 
         case = _load_case(adfobj, case_idx, case_name, var, var_pair, data_var,
@@ -276,7 +273,7 @@ def _load_reference(adfobj, base_name, var, var_pair, data_var,
 
     Returns (uodata, vodata, wgt_base, o_has_dims); wgt_base is the cell
     weights on the mesh, None on a lat/lon grid.  With `unstruct_plotting`,
-    `test_case` asks for the reference on that case's mesh.
+    `test_case` asks for the reference on the mesh that case is compared on.
     """
     kwargs = dict(kwargs)
     wgt_base = None

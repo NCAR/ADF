@@ -707,7 +707,7 @@ class AdfDiag(AdfWeb):
             variable) from gridding each other's files, possibly while they are
             still being written.
         """
-        if not self.native_grid.get(case_name, False) or self.unstructured_plotting:
+        if not self.native_grid.get(case_name, False) or self.plot_on_mesh(case_name):
             return
         # End if
 
@@ -720,7 +720,8 @@ class AdfDiag(AdfWeb):
             # Every variable of the case would fail the same way, so stop here:
             emsg = f"'{case_name}' is on a native grid, but has no 'weights_file' to"
             emsg += (
-                " grid it to lat/lon.  Add one, or set 'unstructured_plotting: true'."
+                " grid it to lat/lon.  Add one, or set 'unstructured_plotting: true'"
+                " for this case."
             )
             self.end_diag_fail(emsg)
         # End if

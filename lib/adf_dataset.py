@@ -261,8 +261,9 @@ class AdfData:  # pylint: disable=too-many-public-methods
     ):
         """The directory to read `case`'s time series of `var` from.
 
-        When native-grid data is plotted on lat/lon (not 'unstructured_plotting'),
-        the ADF grids the time series it makes into a "gridded" sub-directory.
+        When native-grid data is plotted on lat/lon ('unstructured_plotting' not
+        set for `case`), the ADF grids the time series it makes into a
+        "gridded" sub-directory.
         Those copies are read only when they are up to date for `var`: every
         native file needed for the case's time series years has a copy that is
         not older than it and was made with the settings this run would use
@@ -296,7 +297,7 @@ class AdfData:  # pylint: disable=too-many-public-methods
         gridded = ts_loc / "gridded"
         if (
             not self.adf.native_grid.get(case, False)
-            or self.adf.unstructured_plotting
+            or self.adf.plot_on_mesh(case)
             or not gridded.is_dir()
         ):
             return ts_loc
@@ -464,7 +465,7 @@ class AdfData:  # pylint: disable=too-many-public-methods
     def native_header_field(self, case, var, season, lev=None, baseline=False):
         """A native case's seasonal mean of `var` on its own grid, for a map header.
 
-        For plots made on a lat/lon grid from a native case (not
+        For plots made on a lat/lon grid from a native case (one without
         'unstructured_plotting', which plots the native data itself), so that
         the header's numbers are the model's own, weighted by its cell areas,
         rather than those of the interpolated field drawn.
@@ -489,7 +490,7 @@ class AdfData:  # pylint: disable=too-many-public-methods
             None when `case` is not on a native grid, is plotted natively, or
             has no native climo for `var` (and `lev`).
         """
-        if self.adf.unstructured_plotting or not self.adf.native_grid.get(case, False):
+        if self.adf.plot_on_mesh(case) or not self.adf.native_grid.get(case, False):
             return None
         # End if
         key = (case, var, lev, baseline)
@@ -1021,17 +1022,18 @@ class AdfData:  # pylint: disable=too-many-public-methods
     def _regrid_files(self, case, field, kwargs):
         """The test case's regridded file(s) for `field`, updating `kwargs` to match.
 
-        With 'unstructured_plotting', a lat/lon test case compared with a
-        native reference is put onto the reference's mesh by the regridding
-        stage, so its regridded file is on that mesh although the case has no
-        'mesh_file' of its own: such a file is opened on the reference's mesh.
-        Otherwise the regridded file, or the native climo
-        (:meth:`_native_climo_fallback`).
+        A test case compared on the baseline's mesh (the baseline plotted on
+        its mesh, the case not; see AdfInfo.comparison_mesh) is put onto that
+        mesh by the regridding stage, so its regridded file is on that mesh
+        although the case's own grid is lat/lon (or gridded to it): such a
+        file is opened on the baseline's mesh.  Otherwise the regridded file,
+        or the native climo (:meth:`_native_climo_fallback`).
         """
+        comparison = self.adf.comparison_mesh(case)
         fils = self.get_regrid_file(case, field)
         if not fils:
             fils = self._native_climo_fallback(
-                case, field, self.get_climo_file(case, field)
+                case, field, self.get_climo_file(case, field), comparison
             )
         if not fils:
             warnings.warn(
@@ -1039,9 +1041,7 @@ class AdfData:  # pylint: disable=too-many-public-methods
                 f"{case}, variable: {field}"
             )
             return fils
-        if getattr(self.adf, "unstructured_plotting", False) and not kwargs.get(
-            "mesh_file"
-        ):
+        if comparison == "baseline":
             base_mesh = self.adf.mesh_files.get("baseline_mesh_file")
             if base_mesh and self._on_native_dim(fils[0]):
                 kwargs["mesh_file"] = base_mesh
@@ -1114,13 +1114,51 @@ class AdfData:  # pylint: disable=too-many-public-methods
             )
         return fils
 
+    def mesh_kwargs(self, case):
+        """Loader keyword arguments for `case`'s regridded files on a mesh, else empty.
+
+        For a test case, by the mesh it is compared with the reference on (see
+        AdfInfo.comparison_mesh): its own (its mesh file), the baseline's (the
+        loader picks the baseline's mesh file, see :meth:`_regrid_files`), or
+        none (lat/lon).  For the baseline, its own mesh when it is plotted on
+        it.
+
+        Parameters
+        ----------
+        case : str
+            A test case, or the baseline's name.
+
+        Returns
+        -------
+        dict
+            ``unstructured_plotting`` (and ``mesh_file``), or empty.
+        """
+        if case == self.ref_case_label:
+            if self.adf.plot_on_mesh(case):
+                return {
+                    "unstructured_plotting": True,
+                    "mesh_file": self.adf.mesh_files["baseline_mesh_file"],
+                }
+            return {}
+        side = self.adf.comparison_mesh(case)
+        if side == "test":
+            idx = self.case_names.index(case)
+            return {
+                "unstructured_plotting": True,
+                "mesh_file": self.adf.mesh_files["test_mesh_file"][idx],
+            }
+        if side == "baseline":
+            return {"unstructured_plotting": True}
+        return {}
+
     def get_ref_on_mesh_file(self, test_case, field):
         """Return the reference for `field` on a test case's mesh, as a list.
 
-        With 'unstructured_plotting', the regridding stage writes a lat/lon
-        reference (a lat/lon baseline, or observations) onto each native test
-        case's mesh, as {ref}_{case}_{field}_reference_on_mesh_YYYY-YYYY.nc,
-        named after the case's climatology years.  Empty when there is none.
+        For each native test case plotted on its mesh, the regridding stage
+        writes a lat/lon reference (a lat/lon baseline, a native baseline
+        gridded to lat/lon, or observations) onto the case's mesh, as
+        {ref}_{case}_{field}_reference_on_mesh_YYYY-YYYY.nc, named after the
+        case's climatology years.  Empty when there is none.
         """
         rlbl = self.ref_labels.get(field)
         if rlbl is None or test_case is None:
@@ -1226,11 +1264,20 @@ class AdfData:  # pylint: disable=too-many-public-methods
         the case's mesh; when the case's grid is coarser than the reference's,
         the reference regridded onto the case's grid
         (:meth:`get_ref_on_case_grid_file`).  Otherwise the usual reference
-        regridded file, or with 'unstructured_plotting' the native climo
+        regridded file, or for a comparison on a mesh the native climo
         (:meth:`_native_climo_fallback`).
         """
         test_case = kwargs.pop("test_case", None)
-        if getattr(self.adf, "unstructured_plotting", False):
+        if test_case:
+            comparison = self.adf.comparison_mesh(test_case)
+        elif self.adf.plot_on_mesh(self.ref_case_label):
+            comparison = "baseline"
+        elif kwargs.get("unstructured_plotting", False):
+            # A caller plotting on a mesh without naming the test case:
+            comparison = "test"
+        else:
+            comparison = None
+        if comparison == "test":
             fils = self.get_ref_on_mesh_file(test_case, field)
             if fils:
                 idx = self.case_names.index(test_case)
@@ -1251,7 +1298,10 @@ class AdfData:  # pylint: disable=too-many-public-methods
             return []
         if not fils:
             fils = self._native_climo_fallback(
-                self._ref_source(field), field, self.get_reference_climo_file(field)
+                self._ref_source(field),
+                field,
+                self.get_reference_climo_file(field),
+                comparison,
             )
         if not fils:
             warnings.warn(
@@ -1313,14 +1363,16 @@ class AdfData:  # pylint: disable=too-many-public-methods
             **kwargs,
         )
 
-    def _native_climo_fallback(self, case, field, climo_fils):
+    def _native_climo_fallback(self, case, field, climo_fils, comparison=None):
         """Native climo file(s) to plot natively when there is no regridded file.
 
-        A run plotting on the native grid ('unstructured_plotting') reads the
-        files the regridding stage leaves on that grid, but a config may leave
-        that stage out (the CLM uxarray setup does), and then the native climo
-        is already what is wanted.  Otherwise there is no fallback: a native
-        climo is no stand-in for a lat/lon regridded file.  Its values are
+        A case plotted on its mesh ('unstructured_plotting' set for it) reads
+        the files the regridding stage leaves on that grid, but a config may
+        leave that stage out (the CLM uxarray setup does), and then the native
+        climo is already what is wanted.  Otherwise there is no fallback: a
+        native climo is no stand-in for a lat/lon regridded file.  `comparison`
+        is the side whose mesh the comparison is on (see
+        AdfInfo.comparison_mesh), None for a lat/lon comparison.  Its values are
         converted as a regridded file left by an older ADF would be (see
         :meth:`_regrid_converters`).
 
@@ -1330,10 +1382,14 @@ class AdfData:  # pylint: disable=too-many-public-methods
         would have done are named in a warning, once per variable: putting a
         lat/lon side onto the mesh, and interpolating to pressure levels.
         """
-        if not getattr(self.adf, "unstructured_plotting", False) or not climo_fils:
+        if comparison is None or not climo_fils:
             return []
         if not self._on_native_dim(climo_fils[0]):
             self._latlon_warning(case, field)
+            return []
+        if not self.adf.plot_on_mesh(case):
+            # A native case gridded to lat/lon for this comparison: its native
+            # climo is on the wrong grid for the other side's mesh.
             return []
         if not self._regrid_step_configured() and self._has_levels(
             climo_fils[0], field

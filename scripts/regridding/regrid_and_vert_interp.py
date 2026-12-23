@@ -192,7 +192,7 @@ def regrid_and_vert_interp(adf):
             # climo or before from its time series:
             gridding_note = ""
             gridding_signature = None
-            if getattr(adf, "native_grid", {}).get(case_name, False) and not adf.unstructured_plotting:
+            if getattr(adf, "native_grid", {}).get(case_name, False) and not adf.plot_on_mesh(case_name):
                 gridding_note = _gridding_note(
                     adf, var, case_idx, from_climo=_is_unstructured(model_ds)
                 )
@@ -384,9 +384,9 @@ def regrid_and_vert_interp(adf):
         adf.debug_log(
             "regrid: plot statistics (means, RMSE, differences) are computed on "
             "the grid named in the 'regrid:' lines the plots log.  With "
-            "'unstructured_plotting: true' a native case is compared on its "
-            "native mesh, and without it on a lat/lon grid, so the same pair of "
-            "cases gives slightly different statistics in the two modes."
+            "'unstructured_plotting: true' for a native case, a comparison with "
+            "it is on its native mesh, and without it on a lat/lon grid, so the "
+            "same pair of cases gives slightly different statistics in the two modes."
         )
     print("  ...CAM climatologies have been regridded successfully.")
 
@@ -646,7 +646,7 @@ def _write_reference_files(
         # note (see REGRID_NOTE_ATTR):
         gridding_note = ""
         gridding_signature = None
-        if getattr(adf, "native_grid", {}).get(base, False) and not adf.unstructured_plotting:
+        if getattr(adf, "native_grid", {}).get(base, False) and not adf.plot_on_mesh(base):
             gridding_note = _gridding_note(
                 adf, var, from_climo=_is_unstructured(ref_ds)
             )
@@ -725,9 +725,10 @@ def _write_reference_on_mesh(
 ):
     """Write the lat/lon reference for `var` onto a native test case's mesh.
 
-    With 'unstructured_plotting' a native case is compared with its reference
-    on its own mesh.  When the reference is on a lat/lon grid (a lat/lon
-    baseline, or observations), its file as the plots would read it -- the
+    A native case plotted on its mesh ('unstructured_plotting' set for it) is
+    compared with its reference on that mesh (the mesh wins).  When the
+    reference is on a lat/lon grid (a lat/lon baseline, a native baseline
+    gridded to lat/lon, or observations), its file as the plots would read it -- the
     baseline file written by `_write_reference_files`, already on the
     pressure levels, or the observation file -- is remapped onto the mesh and
     written as {ref}_{case}_{var}_reference_on_mesh_YYYY-YYYY.nc (the case's
@@ -1511,7 +1512,7 @@ def _climo_gridding_signature(adf, case_name, case_idx, climo_files):
     """
     if not getattr(adf, "native_grid", {}).get(case_name, False):
         return None
-    if adf.unstructured_plotting or not climo_files:
+    if adf.plot_on_mesh(case_name) or not climo_files:
         return None
     with xr.open_dataset(climo_files[0], decode_times=False) as climo_ds:
         if not _is_unstructured(climo_ds):
@@ -1537,8 +1538,8 @@ def _to_latlon(adf, dset, var, case_name=None, save=False):
     with the case's weights file, so that the rest of this script only ever
     sees lat/lon data and treats it exactly like any other lat/lon case.
 
-    With 'unstructured_plotting', or for data that is not on a native grid,
-    `dset` is returned unchanged.
+    For a case plotted on its mesh ('unstructured_plotting' set for it), or
+    for data that is not on a native grid, `dset` is returned unchanged.
 
     Parameters
     ----------
@@ -1564,7 +1565,9 @@ def _to_latlon(adf, dset, var, case_name=None, save=False):
         The data on a lat/lon grid (or `dset` unchanged, see above).
     """
     # Check the data first: lat/lon data needs nothing else from `adf`.
-    if not _is_unstructured(dset) or adf.unstructured_plotting:
+    if not _is_unstructured(dset):
+        return dset
+    if adf.plot_on_mesh(adf.data.ref_case_label if case_name is None else case_name):
         return dset
 
     if case_name is None:
@@ -1589,7 +1592,7 @@ def _to_latlon(adf, dset, var, case_name=None, save=False):
         # Every variable of the case would fail the same way, so stop here:
         adf.end_diag_fail(
             f"'{label}' is on a native grid, but has no 'weights_file' to grid it "
-            "to lat/lon.  Add one, or set 'unstructured_plotting: true'."
+            "to lat/lon.  Add one, or set 'unstructured_plotting: true' for this case."
         )
 
     adf.debug_log(f"regrid: gridding native '{var}' for '{label}' to lat/lon")

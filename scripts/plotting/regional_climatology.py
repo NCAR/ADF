@@ -61,7 +61,7 @@ def regional_climatology(adfobj):
     Uses ``adfobj.data`` (``load_climo_dataset``, ``load_reference_climo_dataset``,
     ``apply_conversion``, ``ref_case_label``, ``ref_nickname``,
     ``test_nicknames``), ``adfobj.region_list``, ``adfobj.variable_defaults``,
-    ``adfobj.unstructured_plotting``, ``adfobj.mesh_files``,
+    ``adfobj.plot_on_mesh``, ``adfobj.mesh_files``,
     ``adfobj.plot_location``, ``adfobj.compare_obs``, and
     ``utils.normalize_weights``.
 
@@ -215,14 +215,17 @@ def regional_setup(adfobj):
         "base_nickname": base_nickname,
         # Each case read on its own grid: with its own mesh, or as lat/lon
         # data when it has none (a native case compared to a lat/lon one):
-        "base_kwargs": _loader_kwargs(adfobj, adfobj.mesh_files["baseline_mesh_file"]),
-        "case_kwargs": _loader_kwargs(adfobj, adfobj.mesh_files["test_mesh_file"][0]),
+        "base_kwargs": _loader_kwargs(
+            adfobj, adfobj.data.ref_case_label, adfobj.mesh_files["baseline_mesh_file"]),
+        "case_kwargs": _loader_kwargs(
+            adfobj, case_name, adfobj.mesh_files["test_mesh_file"][0]),
     }
 
 
-def _loader_kwargs(adfobj, mesh_file):
-    """Loader keyword arguments for one case: uxarray on `mesh_file`, if any."""
-    if adfobj.unstructured_plotting and mesh_file:
+def _loader_kwargs(adfobj, case, mesh_file):
+    """Loader keyword arguments for one case: uxarray on `mesh_file`, when the
+    case is plotted on its mesh ('unstructured_plotting' set for it)."""
+    if adfobj.plot_on_mesh(case) and mesh_file:
         return {"unstructured_plotting": True, "mesh_file": mesh_file}
     return {}
 

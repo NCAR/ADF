@@ -35,7 +35,7 @@ def meridional_mean(adfobj):
     Directly uses adfobj for the following:
     plot_var_list, plot_location, climo_yrs, variable_defaults,
     read_config_var, get_basic_info, add_website_data, debug_log,
-    compare_obs, unstructured_plotting, native_grid, mesh_files
+    compare_obs, comparison_mesh, plot_on_mesh, mesh_files
 
     Determines whether `lev` dimension is present. If not, makes a line plot;
     if so, makes a contour plot, plus a second one on a log-pressure axis.
@@ -209,7 +209,7 @@ def meridional_mean(adfobj):
         if odata is not None:
             has_dims_ref = utils.validate_dims(odata, ["lat", "lev"])
 
-            # Native-grid data (with 'unstructured_plotting') is binned by longitude:
+            # Native-grid data (plotted on its mesh) is binned by longitude:
             unstruct_ref = _is_unstructured(odata)
 
             # check if there is a lat dimension (native-grid data has none):
@@ -452,10 +452,11 @@ def _is_unstructured(data):
 
 def _native_kwargs(adfobj, casename):
     """
-    Loader keyword arguments for plotting on the native grid, else empty.
+    Loader keyword arguments for plotting on a mesh, else empty.
 
-    With 'unstructured_plotting', a native-grid case's regridded files are
-    still on its native grid, and are opened with uxarray against its mesh.
+    A case compared on a mesh ('unstructured_plotting' set for it or the
+    baseline; the mesh wins) has regridded files on that mesh, opened with
+    uxarray (see AdfData.mesh_kwargs).
 
     Parameters
     ----------
@@ -467,26 +468,9 @@ def _native_kwargs(adfobj, casename):
     Returns
     -------
     dict
-        ``unstructured_plotting`` and ``mesh_file``, or empty.
+        ``unstructured_plotting`` (and ``mesh_file``), or empty.
     """
-    if not adfobj.unstructured_plotting:
-        return {}
-    if not adfobj.native_grid.get(casename, False):
-        if casename != adfobj.data.ref_case_label and adfobj.native_grid.get(
-            adfobj.data.ref_case_label, False
-        ):
-            # A lat/lon case compared with a native reference: the regridding
-            # step put it onto the reference's mesh, which the loader picks
-            # (see AdfData._regrid_files).
-            return {"unstructured_plotting": True}
-        return {}
-    if casename == adfobj.data.ref_case_label:
-        mesh_file = adfobj.mesh_files["baseline_mesh_file"]
-    else:
-        mesh_file = adfobj.mesh_files["test_mesh_file"][
-            adfobj.data.case_names.index(casename)
-        ]
-    return {"unstructured_plotting": True, "mesh_file": mesh_file}
+    return adfobj.data.mesh_kwargs(casename)
 
 
 def _all_plots_present(plot_locations, case_names, var, seasons, plot_type, merid_skip):

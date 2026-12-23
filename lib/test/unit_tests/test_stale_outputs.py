@@ -20,6 +20,7 @@ sys.path.append(str(Path(__file__).parents[2]))
 
 # pylint: disable=import-error,wrong-import-position
 from adf_file_utils import newer_inputs, stale_note  # noqa: E402
+from mesh_fakes import mesh_settings  # noqa: E402  # pylint: disable=import-error
 
 # pylint: enable=import-error,wrong-import-position
 
@@ -166,7 +167,10 @@ def _adf(native=True, unstructured_plotting=False):
     """A stand-in for the AdfDiag settings _climo_gridding_signature reads."""
     return SimpleNamespace(
         native_grid={"case": native, "base": native},
-        unstructured_plotting=unstructured_plotting,
+        **mesh_settings(
+            {"case": unstructured_plotting, "base": unstructured_plotting},
+            {"case": native, "base": native},
+        ),
         latlon_wgt_files={"test_wgts_file": ["t.nc"], "baseline_wgts_file": "b.nc"},
         latlon_regrid_method={
             "test_regrid_method": ["bilinear"],

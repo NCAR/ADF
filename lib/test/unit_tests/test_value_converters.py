@@ -23,6 +23,7 @@ sys.path.append(str(Path(__file__).parents[2]))
 
 # pylint: disable=import-error,wrong-import-position
 from adf_dataset import AdfData  # noqa: E402
+from mesh_fakes import mesh_settings  # noqa: E402  # pylint: disable=import-error
 
 # pylint: enable=import-error,wrong-import-position
 
@@ -50,7 +51,7 @@ def _data(compare_obs, ref_labels=None):
     data.adf = SimpleNamespace(
         variable_defaults=DEFAULTS,
         compare_obs=compare_obs,
-        unstructured_plotting=False,
+        **mesh_settings({}, {}, compare_obs=compare_obs),
         debug_log=lambda msg: None,
     )
     data.case_names = [CASE]

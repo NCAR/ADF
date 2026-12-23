@@ -106,7 +106,7 @@ def global_latlon_map(adfobj):
     print("  ...lat/lon maps have been generated successfully.")
 
 
-def process_variable(adfobj, var, seasons, pres_levs, plot_type, redo_plot, unstruct_plotting):
+def process_variable(adfobj, var, seasons, pres_levs, plot_type, redo_plot):
     vres = adfobj.variable_defaults.get(var, {})
     vres["plot_type"] = __name__
     vres = plot_utils.add_var_name_key_to_vres(adfobj, var, vres)
@@ -116,40 +116,35 @@ def process_variable(adfobj, var, seasons, pres_levs, plot_type, redo_plot, unst
     # can be specified in adfobj basic info as 'central_longitude' or supplied as a number,
     # otherwise defaults to 180
     vres['central_longitude'] = plot_utils.get_central_longitude(adfobj)
-    vres['unstructured_plotting'] = unstruct_plotting
+    vres['unstructured_plotting'] = False
 
-    if unstruct_plotting:
-        # On the mesh, each case is compared with the reference on its own
-        # mesh (a lat/lon reference is put there by the regridding step; see
-        # AdfData._reference_files), so it is loaded with each case:
-        for case_idx, case_name in enumerate(adfobj.data.case_names):
-            odata, cvres = load_reference_data(adfobj, var, dict(vres), test_case=case_name)
-            if odata is None:
-                continue
-            process_case(adfobj, case_name, case_idx, var, odata,
-                        seasons, pres_levs, plot_type, redo_plot,
-                        cvres, web_category)
-        return
-
-    # Load reference data
-    #odata = load_reference_data(adfobj, var)
-    vres_in = dict(vres)
-    odata, vres = load_reference_data(adfobj, var, vres)
-    if odata is None:
-        print(f"[global_latlon_map][process_variable] finds no reference data.")
-        return
+    # The lat/lon reference, shared by the cases compared on lat/lon; loaded
+    # the first time one needs it:
+    shared = None
 
     #Loop over model cases:
     for case_idx, case_name in enumerate(adfobj.data.case_names):
-        codata, cvres = odata, vres
-        if adfobj.data.get_ref_on_case_grid_file(case_name, var):
+        if adfobj.comparison_mesh(case_name):
+            # Compared on a mesh ('unstructured_plotting' set for this case or
+            # the baseline; the mesh wins): the reference as this case sees
+            # it, on the shared mesh (see AdfData._reference_files):
+            codata, cvres = load_reference_data(
+                adfobj, var, dict(vres, unstructured_plotting=True), test_case=case_name
+            )
+        elif adfobj.data.get_ref_on_case_grid_file(case_name, var):
             # This case is on a coarser grid than the reference, so the
             # regridding step put the reference onto the case's grid:
             codata, cvres = load_reference_data(
-                adfobj, var, dict(vres_in), test_case=case_name
+                adfobj, var, dict(vres), test_case=case_name
             )
-            if codata is None:
-                continue
+        else:
+            if shared is None:
+                shared = load_reference_data(adfobj, var, dict(vres))
+                if shared[0] is None:
+                    print(f"[global_latlon_map][process_variable] finds no reference data.")
+            codata, cvres = shared
+        if codata is None:
+            continue
         process_case(adfobj, case_name, case_idx, var, codata,
                     seasons, pres_levs, plot_type, redo_plot,
                     cvres, web_category)
@@ -159,9 +154,9 @@ def process_variable(adfobj, var, seasons, pres_levs, plot_type, redo_plot, unst
 def load_reference_data(adfobj, var, vres, test_case=None):
     """Load and validate reference data.
 
-    `test_case` asks for the reference as that case sees it: on its mesh with
-    'unstructured_plotting', or on its grid when that is coarser than the
-    reference's (see AdfData._reference_files).
+    `test_case` asks for the reference as that case sees it: on the mesh the
+    two are compared on (see AdfInfo.comparison_mesh), or on its grid when
+    that is coarser than the reference's (see AdfData._reference_files).
     """
     if not adfobj.compare_obs:
         base_name = adfobj.data.ref_case_label
@@ -282,11 +277,6 @@ def process_case(adfobj, case_name, case_idx, var, odata, seasons,
 
 def get_plot_config(adfobj):
     """Get plotting configuration from ADF object."""
-    unstruct_plotting = adfobj.unstructured_plotting
-    if unstruct_plotting:
-        unstructured = unstruct_plotting
-    else:
-        unstructured = False
     return {
         'seasons': {
             "ANN": np.arange(1,13,1),
@@ -298,7 +288,6 @@ def get_plot_config(adfobj):
         'plot_type': adfobj.read_config_var("diag_basic_info").get('plot_type', 'png'),
         'redo_plot': adfobj.get_basic_info('redo_plot'),
         'pres_levs': adfobj.get_basic_info("plot_press_levels"),
-        'unstruct_plotting': unstructured
     }
 
 

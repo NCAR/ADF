@@ -24,6 +24,7 @@ pytest.importorskip("xarray")
 sys.path.append(str(Path(__file__).parents[2]))
 
 from adf_dataset import AdfData  # noqa: E402  # pylint: disable=import-error
+from mesh_fakes import mesh_settings  # noqa: E402  # pylint: disable=import-error
 
 CLIMO = ["case_TBOT_climo.nc"]
 BASE_CLIMO = ["base_TBOT_climo.nc"]
@@ -40,16 +41,22 @@ def _data(
     climo_native=True,
     regrid_step=True,
     levels=False,
+    native=("case", "base"),
 ):
     """An AdfData stand-in recording which files (and meshes) the loaders open.
 
     `native_file` is whether the regridded files are on the native grid,
     `climo_native` whether the climo files are; `regrid_step` whether the
     config lists a regridding script; `levels` whether the variable is 3-D.
+    `unstructured` is the 'unstructured_plotting' setting of the test case and
+    the baseline, and `native` names those of the two on a native grid.
     """
     obj = SimpleNamespace(
         adf=SimpleNamespace(
-            unstructured_plotting=unstructured,
+            **mesh_settings(
+                {"case": unstructured, "base": unstructured},
+                {name: True for name in native},
+            ),
             debug_log=lambda msg: None,
             mesh_files={
                 "test_mesh_file": ["case_mesh.nc"],
@@ -73,7 +80,9 @@ def _data(
         meshes=[],
     )
     obj._native_climo_fallback = (
-        lambda case, field, fils: AdfData._native_climo_fallback(obj, case, field, fils)
+        lambda case, field, fils, comparison=None: AdfData._native_climo_fallback(
+            obj, case, field, fils, comparison
+        )
     )
     obj._reference_files = lambda field, kwargs: AdfData._reference_files(
         obj, field, kwargs
@@ -185,7 +194,9 @@ def test_lat_lon_case_on_the_reference_mesh():
     The case has no 'mesh_file' of its own, so the plots pass none; its
     regridded file is on the reference's grid, and is opened on its mesh.
     """
-    obj = _data(unstructured=True, regrid_fils=["rg.nc"], native_file=True)
+    obj = _data(
+        unstructured=True, regrid_fils=["rg.nc"], native_file=True, native=("base",)
+    )
     AdfData.load_regrid_dataset(obj, "case", "TBOT", mesh_file=None)
     assert obj.meshes == ["base_mesh.nc"]
 

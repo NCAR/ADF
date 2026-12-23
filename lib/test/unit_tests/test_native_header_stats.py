@@ -23,6 +23,7 @@ sys.path.append(str(Path(__file__).parents[2]))
 # pylint: disable=import-error,wrong-import-position,protected-access
 import adf_utils as utils  # noqa: E402
 from adf_dataset import AdfData  # noqa: E402
+from mesh_fakes import mesh_settings  # noqa: E402  # pylint: disable=import-error
 
 # pylint: enable=import-error,wrong-import-position
 
@@ -72,9 +73,13 @@ def test_overlap_mask_needs_both():
 
 # AdfData.header_stats
 # --------------------
-def _data(native_cases=(), compare_obs=True):
+def _data(native_cases=(), compare_obs=True, on_mesh=False):
     adf = SimpleNamespace(
-        unstructured_plotting=False,
+        **mesh_settings(
+            {case: on_mesh for case in native_cases},
+            {case: True for case in native_cases},
+            compare_obs=compare_obs,
+        ),
         native_grid={case: True for case in native_cases},
         compare_obs=compare_obs,
         model_component="atm",
@@ -130,8 +135,7 @@ def test_polar_domain_keeps_only_the_cap():
 
 def test_unstructured_plotting_has_no_native_header_field():
     """Plots on the mesh weight by cell area already: no native field here."""
-    data = _data(native_cases=("case",))
-    data.adf.unstructured_plotting = True
+    data = _data(native_cases=("case",), on_mesh=True)
     assert data.native_header_field("case", "T", "ANN") is None
 
 
