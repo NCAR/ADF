@@ -11,8 +11,13 @@ import unittest
 import sys
 import os
 import os.path
-import logging
-import glob
+from contextlib import chdir
+from copy import deepcopy
+from datetime import datetime
+from pathlib import Path
+from shutil import rmtree
+from tempfile import mkdtemp
+from unittest.mock import patch
 
 # Set relevant path variables:
 _CURRDIR = os.path.abspath(os.path.dirname(__file__))
@@ -38,21 +43,11 @@ class AdfBaseTestRoutine(unittest.TestCase):
     complete code coverage for AdfBase.
     """
 
-    # Set-up unit tests:
-    def tearDown(self):
-        """
-        Remove log files (if they exist).
-        """
-
-        debug_list = glob.glob("ADF_debug*.log")
-
-        for dfile in debug_list:
-            # Remove log file if it exists:
-            if os.path.exists(dfile):
-                os.remove(dfile)
-
-        # Close all log streams:
-        logging.shutdown()
+    def setUp(self):
+        """Keep each test's logs separate from other tests and user files."""
+        log_dir = mkdtemp()
+        self.addCleanup(rmtree, log_dir)
+        self.enterContext(chdir(log_dir))
 
     def test_adfbase_debug_create(self):
         """
@@ -141,6 +136,60 @@ class AdfBaseTestRoutine(unittest.TestCase):
 
                 # Check that log text matches what was written:
                 self.assertEqual("DEBUG:ADF:test\n", log_text)
+
+    def test_debug_log_separate_files(self):
+        """Keep both logs usable when the clock ticks between instances."""
+        with patch("adf_base.datetime") as clock:
+            now = datetime(2026, 1, 1)
+            clock.now.side_effect = [now, now.replace(second=1)]
+            first = AdfBase(debug=True)
+            second = AdfBase(debug=True)
+
+        first.debug_log("one")
+        second.debug_log("two")
+        first.debug_log("three")
+
+        self.assertEqual(
+            Path(first.debug_fname).read_text(encoding="utf-8"),
+            "DEBUG:ADF:one\nDEBUG:ADF:three\n",
+        )
+        self.assertEqual(
+            Path(second.debug_fname).read_text(encoding="utf-8"), "DEBUG:ADF:two\n"
+        )
+
+    def test_debug_log_same_second(self):
+        """Append each message once when both instances name the same file."""
+        with patch("adf_base.datetime") as clock:
+            now = datetime(2026, 1, 1)
+            clock.now.side_effect = [now, now.replace(microsecond=1)]
+            first = AdfBase(debug=True)
+            first.debug_log("one")
+            second = AdfBase(debug=True)
+
+        second.debug_log("two")
+        self.assertEqual(first.debug_fname, second.debug_fname)
+        self.assertEqual(
+            Path(first.debug_fname).read_text(encoding="utf-8"),
+            "DEBUG:ADF:one\nDEBUG:ADF:two\n",
+        )
+
+    def test_debug_log_configured_root(self):
+        """Write to the ADF file without sending messages to a root handler."""
+        with self.assertNoLogs(level="DEBUG"):
+            adf = AdfBase(debug=True)
+            adf.debug_log("test")
+        self.assertEqual(
+            Path(adf.debug_fname).read_text(encoding="utf-8"), "DEBUG:ADF:test\n"
+        )
+
+    def test_debug_log_copy(self):
+        """Keep the original log destination when copying an ADF object."""
+        original = AdfBase(debug=True)
+        duplicate = deepcopy(original)
+        duplicate.debug_log("copy")
+        self.assertEqual(
+            Path(original.debug_fname).read_text(encoding="utf-8"), "DEBUG:ADF:copy\n"
+        )
 
     def test_adfbase_script_end_fail(self):
         """
