@@ -17,6 +17,7 @@ Currently this class only does two things:
 # ++++++++++++++++++++++++++++++
 
 import logging
+import weakref
 from datetime import datetime
 
 # +++++++++++++++++++++++++
@@ -27,6 +28,22 @@ from datetime import datetime
 class AdfError(RuntimeError):
     """Class used to handle ADF value errors
     (e.g., log user errors without backtrace)"""
+
+
+class _DebugLogger(logging.Logger):
+    """Log to one ADF file without registering a shared logger by name."""
+
+    def __init__(self, filename):
+        super().__init__("ADF", level=logging.DEBUG)
+        self.propagate = False
+        self._handler = logging.FileHandler(filename, errors="backslashreplace")
+        self._handler.setFormatter(logging.Formatter(logging.BASIC_FORMAT))
+        self.addHandler(self._handler)
+        weakref.finalize(self, self._handler.close)
+
+    def __reduce__(self):
+        # Logger normally restores by name, but this logger belongs to one file.
+        return type(self), (self._handler.baseFilename,)
 
 
 # +++++++++++++++++
@@ -55,11 +72,7 @@ class AdfBase:
         )
 
         # Create debug log, if requested:
-        if debug:
-            logging.basicConfig(filename=self.__debug_fname, level=logging.DEBUG)
-            self.__debug_log = logging.getLogger("ADF")
-        else:
-            self.__debug_log = None
+        self.__debug_log = _DebugLogger(self.__debug_fname) if debug else None
 
     #########
 
